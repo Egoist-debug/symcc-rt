@@ -17,9 +17,11 @@
 #define SHADOW_H
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <map>
+#include <mutex>
 
 #include <Runtime.h>
 
@@ -54,6 +56,12 @@ constexpr uintptr_t pageOffset(uintptr_t addr) {
 /// A mapping from page addresses to the corresponding shadow regions. Each
 /// shadow is large enough to hold one expression per byte on the shadowed page.
 extern std::map<uintptr_t, SymExpr *> g_shadow_pages;
+
+/// Fast-path indicator set once any symbolic byte enters shadow memory.
+extern std::atomic<bool> g_has_symbolic_shadow;
+
+/// Global recursive runtime mutex protecting shadow pages and solver state.
+std::recursive_mutex &runtimeMutex();
 
 /// An iterator that walks over the shadow bytes corresponding to a memory
 /// region. If there is no shadow for any given memory address, it just returns
@@ -164,6 +172,7 @@ public:
 
 protected:
   static SymExpr *getOrCreateShadow(uintptr_t address) {
+    std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
     if (auto *shadow = getShadow(address))
       return shadow;
 
@@ -213,6 +222,10 @@ template <typename T> struct ReadWriteShadow {
 /// Check whether the indicated memory range is concrete, i.e., there is no
 /// symbolic byte in the entire region.
 template <typename T> bool isConcrete(T *addr, size_t nbytes) {
+  if (!g_has_symbolic_shadow.load(std::memory_order_acquire))
+    return true;
+
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   // Fast path for allocations within one page.
   auto byteBuf = reinterpret_cast<uintptr_t>(addr);
   if (pageStart(byteBuf) == pageStart(byteBuf + nbytes) &&

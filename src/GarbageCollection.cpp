@@ -15,6 +15,7 @@
 
 #include "GarbageCollection.h"
 
+#include <mutex>
 #include <vector>
 
 #include <Runtime.h>
@@ -24,10 +25,12 @@
 std::vector<ExpressionRegion> expressionRegions;
 
 void registerExpressionRegion(ExpressionRegion r) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   expressionRegions.push_back(std::move(r));
 }
 
 std::set<SymExpr> collectReachableExpressions() {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   std::set<SymExpr> reachableExpressions;
   auto collectReachableExpressions = [&](ExpressionRegion r) {
     auto *end = r.first + r.second;

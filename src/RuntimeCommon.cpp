@@ -19,6 +19,7 @@
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <variant>
@@ -32,10 +33,9 @@ namespace {
 
 constexpr int kMaxFunctionArguments = 256;
 
-/// Global storage for function parameters and the return value.
-SymExpr g_return_value;
-std::array<SymExpr, kMaxFunctionArguments> g_function_arguments;
-// TODO make thread-local
+/// Per-thread storage for function parameters and the return value.
+thread_local SymExpr g_return_value = nullptr;
+thread_local std::array<SymExpr, kMaxFunctionArguments> g_function_arguments{};
 
 SymExpr buildMinSignedInt(uint8_t bits) {
   return _sym_build_integer((uint64_t)(1) << (bits - 1), bits);
@@ -102,6 +102,10 @@ SymExpr _sym_get_parameter_expression(uint8_t index) {
 }
 
 void _sym_memcpy(uint8_t *dest, const uint8_t *src, size_t length) {
+  if (!g_has_symbolic_shadow.load(std::memory_order_acquire))
+    return;
+
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   if (isConcrete(src, length) && isConcrete(dest, length))
     return;
 
@@ -111,8 +115,15 @@ void _sym_memcpy(uint8_t *dest, const uint8_t *src, size_t length) {
 }
 
 void _sym_memset(uint8_t *memory, SymExpr value, size_t length) {
+  if (value == nullptr && !g_has_symbolic_shadow.load(std::memory_order_acquire))
+    return;
+
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   if ((value == nullptr) && isConcrete(memory, length))
     return;
+
+  if (value != nullptr)
+    g_has_symbolic_shadow.store(true, std::memory_order_release);
 
   ReadWriteShadow shadow(memory, length);
   std::fill(shadow.begin(), shadow.end(), value);
@@ -123,6 +134,10 @@ void _sym_memmove(uint8_t *dest, const uint8_t *src, size_t length) {
   // regions, we need to copy the symbolic expressions over. (In the case where
   // only the destination is symbolic, this means making it concrete.)
 
+  if (!g_has_symbolic_shadow.load(std::memory_order_acquire))
+    return;
+
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   if (isConcrete(src, length) && isConcrete(dest, length))
     return;
 
@@ -136,6 +151,11 @@ void _sym_memmove(uint8_t *dest, const uint8_t *src, size_t length) {
 
 SymExpr _sym_read_memory(uint8_t *addr, size_t length, bool little_endian) {
   assert(length && "Invalid query for zero-length memory region");
+
+  if (!g_has_symbolic_shadow.load(std::memory_order_acquire))
+    return nullptr;
+
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
 
 #ifdef DEBUG_RUNTIME
   std::cerr << "Reading " << length << " bytes from address " << P(addr)
@@ -165,6 +185,11 @@ void _sym_write_memory(uint8_t *addr, size_t length, SymExpr expr,
                        bool little_endian) {
   assert(length && "Invalid query for zero-length memory region");
 
+  if (expr == nullptr && !g_has_symbolic_shadow.load(std::memory_order_acquire))
+    return;
+
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+
 #ifdef DEBUG_RUNTIME
   std::cerr << "Writing " << length << " bytes to address " << P(addr)
             << std::endl;
@@ -173,6 +198,9 @@ void _sym_write_memory(uint8_t *addr, size_t length, SymExpr expr,
 
   if (expr == nullptr && isConcrete(addr, length))
     return;
+
+  if (expr != nullptr)
+    g_has_symbolic_shadow.store(true, std::memory_order_release);
 
   ReadWriteShadow shadow(addr, length);
   if (expr == nullptr) {
@@ -191,6 +219,7 @@ void _sym_write_memory(uint8_t *addr, size_t length, SymExpr expr,
 
 SymExpr _sym_build_extract(SymExpr expr, uint64_t offset, uint64_t length,
                            bool little_endian) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t totalBits = _sym_bits_helper(expr);
   assert((totalBits % 8 == 0) && "Aggregate type contains partial bytes");
 
@@ -220,6 +249,7 @@ SymExpr _sym_build_bswap(SymExpr expr) {
 
 SymExpr _sym_build_insert(SymExpr target, SymExpr to_insert, uint64_t offset,
                           bool little_endian) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bitsToInsert = _sym_bits_helper(to_insert);
   assert((bitsToInsert % 8 == 0) &&
          "Expression to insert contains partial bytes");
@@ -251,6 +281,7 @@ SymExpr _sym_build_insert(SymExpr target, SymExpr to_insert, uint64_t offset,
 }
 
 SymExpr _sym_build_zero_bytes(size_t length) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   auto zero_byte = _sym_build_integer(0, 8);
 
   auto result = zero_byte;
@@ -262,6 +293,7 @@ SymExpr _sym_build_zero_bytes(size_t length) {
 }
 
 SymExpr _sym_build_sadd_sat(SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
   SymExpr min = buildMinSignedInt(bits);
   SymExpr max = buildMaxSignedInt(bits);
@@ -283,6 +315,7 @@ SymExpr _sym_build_sadd_sat(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_uadd_sat(SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
   SymExpr max = buildMaxUnsignedInt(bits);
   SymExpr add_zext =
@@ -298,6 +331,7 @@ SymExpr _sym_build_uadd_sat(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_ssub_sat(SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
   SymExpr min = buildMinSignedInt(bits);
   SymExpr max = buildMaxSignedInt(bits);
@@ -320,6 +354,7 @@ SymExpr _sym_build_ssub_sat(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_usub_sat(SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
 
   return _sym_build_ite(
@@ -337,6 +372,7 @@ static SymExpr _sym_build_shift_left_overflow(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_sshl_sat(SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
 
   return _sym_build_ite(
@@ -354,6 +390,7 @@ SymExpr _sym_build_sshl_sat(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_ushl_sat(SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
 
   return _sym_build_ite(
@@ -367,6 +404,7 @@ SymExpr _sym_build_ushl_sat(SymExpr a, SymExpr b) {
 
 SymExpr _sym_build_add_overflow(SymExpr a, SymExpr b, bool is_signed,
                                 bool little_endian) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
   SymExpr overflow = [&]() {
     if (is_signed) {
@@ -389,6 +427,7 @@ SymExpr _sym_build_add_overflow(SymExpr a, SymExpr b, bool is_signed,
 
 SymExpr _sym_build_sub_overflow(SymExpr a, SymExpr b, bool is_signed,
                                 bool little_endian) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
   SymExpr overflow = [&]() {
     if (is_signed) {
@@ -411,6 +450,7 @@ SymExpr _sym_build_sub_overflow(SymExpr a, SymExpr b, bool is_signed,
 
 SymExpr _sym_build_mul_overflow(SymExpr a, SymExpr b, bool is_signed,
                                 bool little_endian) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
   SymExpr overflow = [&]() {
     if (is_signed) {
@@ -433,6 +473,7 @@ SymExpr _sym_build_mul_overflow(SymExpr a, SymExpr b, bool is_signed,
 }
 
 SymExpr _sym_build_funnel_shift_left(SymExpr a, SymExpr b, SymExpr c) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(c);
   SymExpr concat = _sym_concat_helper(a, b);
   SymExpr shift = _sym_build_unsigned_rem(c, _sym_build_integer(bits, bits));
@@ -441,6 +482,7 @@ SymExpr _sym_build_funnel_shift_left(SymExpr a, SymExpr b, SymExpr c) {
 }
 
 SymExpr _sym_build_funnel_shift_right(SymExpr a, SymExpr b, SymExpr c) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(c);
   SymExpr concat = _sym_concat_helper(a, b);
   SymExpr shift = _sym_build_unsigned_rem(c, _sym_build_integer(bits, bits));
@@ -450,6 +492,7 @@ SymExpr _sym_build_funnel_shift_right(SymExpr a, SymExpr b, SymExpr c) {
 }
 
 SymExpr _sym_build_abs(SymExpr expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(expr);
   return _sym_build_ite(
       _sym_build_signed_greater_equal(expr, _sym_build_integer(0, bits)), expr,
@@ -462,6 +505,11 @@ void _sym_register_expression_region(SymExpr *start, size_t length) {
 
 void _sym_make_symbolic(const void *data, size_t byte_length,
                         size_t input_offset) {
+  if (byte_length == 0)
+    return;
+
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  g_has_symbolic_shadow.store(true, std::memory_order_release);
   ReadWriteShadow shadow(data, byte_length);
   const uint8_t *data_bytes = reinterpret_cast<const uint8_t *>(data);
   std::generate(shadow.begin(), shadow.end(), [&, i = 0]() mutable {
@@ -474,6 +522,7 @@ void symcc_make_symbolic(const void *start, size_t byte_length) {
     throw std::runtime_error{"Calls to symcc_make_symbolic aren't allowed when "
                              "SYMCC_MEMORY_INPUT isn't set"};
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   static size_t inputOffset = 0; // track the offset across calls
   _sym_make_symbolic(start, byte_length, inputOffset);
   inputOffset += byte_length;
@@ -483,6 +532,7 @@ SymExpr _sym_build_bit_to_bool(SymExpr expr) {
   if (expr == nullptr)
     return nullptr;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return _sym_build_not_equal(expr,
                               _sym_build_integer(0, _sym_bits_helper(expr)));
 }

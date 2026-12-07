@@ -16,3 +16,9 @@
 #include "Shadow.h"
 
 std::map<uintptr_t, SymExpr *> g_shadow_pages;
+std::atomic<bool> g_has_symbolic_shadow{false};
+
+std::recursive_mutex &runtimeMutex() {
+  static std::recursive_mutex mutex;
+  return mutex;
+}

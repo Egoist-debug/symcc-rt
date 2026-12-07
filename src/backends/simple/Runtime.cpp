@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -50,7 +51,7 @@
 namespace {
 
 /// Indicate whether the runtime has been initialized.
-std::atomic_flag g_initialized = ATOMIC_FLAG_INIT;
+std::once_flag g_init_once;
 
 /// The global Z3 context.
 Z3_context g_context;
@@ -108,60 +109,60 @@ SymExpr registerExpression(SymExpr expr) {
 } // namespace
 
 void _sym_initialize(void) {
-  if (g_initialized.test_and_set())
-    return;
-
+  std::call_once(g_init_once, []() {
 #ifndef NDEBUG
-  std::cerr << "Initializing symbolic runtime" << std::endl;
+    std::cerr << "Initializing symbolic runtime" << std::endl;
 #endif
 
-  loadConfig();
-  initLibcWrappers();
-  std::cerr << "This is SymCC running with the simple backend" << std::endl
-            << "For anything but debugging SymCC itself, you will want to use "
-               "the QSYM backend instead (see README.md for build instructions)"
-            << std::endl;
+    loadConfig();
+    initLibcWrappers();
+    std::cerr << "This is SymCC running with the simple backend" << std::endl
+              << "For anything but debugging SymCC itself, you will want to use "
+                 "the QSYM backend instead (see README.md for build instructions)"
+              << std::endl;
 
-  Z3_config cfg;
+    Z3_config cfg;
 
-  cfg = Z3_mk_config();
-  Z3_set_param_value(cfg, "model", "true");
-  Z3_set_param_value(cfg, "timeout", "10000"); // milliseconds
-  if (g_config.randomSeed) {
-    Z3_set_param_value(cfg, "smt.random_seed",
-                       std::to_string(g_config.randomSeed.value()).c_str());
-  }
-  g_context = Z3_mk_context_rc(cfg);
-  Z3_del_config(cfg);
+    cfg = Z3_mk_config();
+    Z3_set_param_value(cfg, "model", "true");
+    Z3_set_param_value(cfg, "timeout", "10000"); // milliseconds
+    if (g_config.randomSeed) {
+      Z3_set_param_value(cfg, "smt.random_seed",
+                         std::to_string(g_config.randomSeed.value()).c_str());
+    }
+    g_context = Z3_mk_context_rc(cfg);
+    Z3_del_config(cfg);
 
 #ifndef NDEBUG
-  Z3_set_error_handler(g_context, handle_z3_error);
+    Z3_set_error_handler(g_context, handle_z3_error);
 #endif
 
-  g_rounding_mode = Z3_mk_fpa_round_nearest_ties_to_even(g_context);
-  Z3_inc_ref(g_context, g_rounding_mode);
+    g_rounding_mode = Z3_mk_fpa_round_nearest_ties_to_even(g_context);
+    Z3_inc_ref(g_context, g_rounding_mode);
 
-  g_solver = Z3_mk_solver(g_context);
-  Z3_solver_inc_ref(g_context, g_solver);
+    g_solver = Z3_mk_solver(g_context);
+    Z3_solver_inc_ref(g_context, g_solver);
 
-  auto *pointerSort = Z3_mk_bv_sort(g_context, 8 * sizeof(void *));
-  Z3_inc_ref(g_context, (Z3_ast)pointerSort);
-  g_null_pointer = Z3_mk_int(g_context, 0, pointerSort);
-  Z3_inc_ref(g_context, g_null_pointer);
-  Z3_dec_ref(g_context, (Z3_ast)pointerSort);
-  g_true = Z3_mk_true(g_context);
-  Z3_inc_ref(g_context, g_true);
-  g_false = Z3_mk_false(g_context);
-  Z3_inc_ref(g_context, g_false);
+    auto *pointerSort = Z3_mk_bv_sort(g_context, 8 * sizeof(void *));
+    Z3_inc_ref(g_context, (Z3_ast)pointerSort);
+    g_null_pointer = Z3_mk_int(g_context, 0, pointerSort);
+    Z3_inc_ref(g_context, g_null_pointer);
+    Z3_dec_ref(g_context, (Z3_ast)pointerSort);
+    g_true = Z3_mk_true(g_context);
+    Z3_inc_ref(g_context, g_true);
+    g_false = Z3_mk_false(g_context);
+    Z3_inc_ref(g_context, g_false);
 
-  if (g_config.logFile.empty()) {
-    g_log = stderr;
-  } else {
-    g_log = fopen(g_config.logFile.c_str(), "w");
-  }
+    if (g_config.logFile.empty()) {
+      g_log = stderr;
+    } else {
+      g_log = fopen(g_config.logFile.c_str(), "w");
+    }
+  });
 }
 
 Z3_ast _sym_build_integer(uint64_t value, uint8_t bits) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   auto *sort = Z3_mk_bv_sort(g_context, bits);
   Z3_inc_ref(g_context, (Z3_ast)sort);
   auto *result =
@@ -171,11 +172,13 @@ Z3_ast _sym_build_integer(uint64_t value, uint8_t bits) {
 }
 
 Z3_ast _sym_build_integer128(uint64_t high, uint64_t low) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_concat(
       g_context, _sym_build_integer(high, 64), _sym_build_integer(low, 64)));
 }
 
 Z3_ast _sym_build_float(double value, int is_double) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   auto *sort = FSORT(is_double);
   Z3_inc_ref(g_context, (Z3_ast)sort);
   auto *result =
@@ -185,6 +188,7 @@ Z3_ast _sym_build_float(double value, int is_double) {
 }
 
 Z3_ast _sym_get_input_byte(size_t offset, uint8_t) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   static std::vector<SymExpr> stdinBytes;
 
   if (offset < stdinBytes.size())
@@ -199,17 +203,31 @@ Z3_ast _sym_get_input_byte(size_t offset, uint8_t) {
   return var;
 }
 
-Z3_ast _sym_build_null_pointer(void) { return g_null_pointer; }
-Z3_ast _sym_build_true(void) { return g_true; }
-Z3_ast _sym_build_false(void) { return g_false; }
-Z3_ast _sym_build_bool(bool value) { return value ? g_true : g_false; }
+Z3_ast _sym_build_null_pointer(void) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  return g_null_pointer;
+}
+Z3_ast _sym_build_true(void) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  return g_true;
+}
+Z3_ast _sym_build_false(void) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  return g_false;
+}
+Z3_ast _sym_build_bool(bool value) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  return value ? g_true : g_false;
+}
 
 Z3_ast _sym_build_neg(Z3_ast expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_bvneg(g_context, expr));
 }
 
 #define DEF_BINARY_EXPR_BUILDER(name, z3_name)                                 \
   SymExpr _sym_build_##name(SymExpr a, SymExpr b) {                            \
+    std::lock_guard<std::recursive_mutex> lock(runtimeMutex());                \
     return registerExpression(Z3_mk_##z3_name(g_context, a, b));               \
   }
 
@@ -248,66 +266,81 @@ DEF_BINARY_EXPR_BUILDER(float_ordered_equal, fpa_eq)
 #undef DEF_BINARY_EXPR_BUILDER
 
 Z3_ast _sym_build_ite(Z3_ast cond, Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_ite(g_context, cond, a, b));
 }
 
 Z3_ast _sym_build_fp_add(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_add(g_context, g_rounding_mode, a, b));
 }
 
 Z3_ast _sym_build_fp_sub(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_sub(g_context, g_rounding_mode, a, b));
 }
 
 Z3_ast _sym_build_fp_mul(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_mul(g_context, g_rounding_mode, a, b));
 }
 
 Z3_ast _sym_build_fp_div(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_div(g_context, g_rounding_mode, a, b));
 }
 
 Z3_ast _sym_build_fp_rem(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_rem(g_context, a, b));
 }
 
 Z3_ast _sym_build_fp_abs(Z3_ast a) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_abs(g_context, a));
 }
 
 Z3_ast _sym_build_fp_neg(Z3_ast a) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_neg(g_context, a));
 }
 
 Z3_ast _sym_build_not(Z3_ast expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_bvnot(g_context, expr));
 }
 
 Z3_ast _sym_build_not_equal(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_not(g_context, Z3_mk_eq(g_context, a, b)));
 }
 
 Z3_ast _sym_build_bool_and(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast operands[] = {a, b};
   return registerExpression(Z3_mk_and(g_context, 2, operands));
 }
 
 Z3_ast _sym_build_bool_or(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast operands[] = {a, b};
   return registerExpression(Z3_mk_or(g_context, 2, operands));
 }
 
 Z3_ast _sym_build_float_ordered_not_equal(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       Z3_mk_not(g_context, _sym_build_float_ordered_equal(a, b)));
 }
 
 Z3_ast _sym_build_float_ordered(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       Z3_mk_not(g_context, _sym_build_float_unordered(a, b)));
 }
 
 Z3_ast _sym_build_float_unordered(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast checks[2];
   checks[0] = Z3_mk_fpa_is_nan(g_context, a);
   checks[1] = Z3_mk_fpa_is_nan(g_context, b);
@@ -315,6 +348,7 @@ Z3_ast _sym_build_float_unordered(Z3_ast a, Z3_ast b) {
 }
 
 Z3_ast _sym_build_float_unordered_greater_than(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast checks[3];
   checks[0] = Z3_mk_fpa_is_nan(g_context, a);
   checks[1] = Z3_mk_fpa_is_nan(g_context, b);
@@ -323,6 +357,7 @@ Z3_ast _sym_build_float_unordered_greater_than(Z3_ast a, Z3_ast b) {
 }
 
 Z3_ast _sym_build_float_unordered_greater_equal(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast checks[3];
   checks[0] = Z3_mk_fpa_is_nan(g_context, a);
   checks[1] = Z3_mk_fpa_is_nan(g_context, b);
@@ -331,6 +366,7 @@ Z3_ast _sym_build_float_unordered_greater_equal(Z3_ast a, Z3_ast b) {
 }
 
 Z3_ast _sym_build_float_unordered_less_than(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast checks[3];
   checks[0] = Z3_mk_fpa_is_nan(g_context, a);
   checks[1] = Z3_mk_fpa_is_nan(g_context, b);
@@ -339,6 +375,7 @@ Z3_ast _sym_build_float_unordered_less_than(Z3_ast a, Z3_ast b) {
 }
 
 Z3_ast _sym_build_float_unordered_less_equal(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast checks[3];
   checks[0] = Z3_mk_fpa_is_nan(g_context, a);
   checks[1] = Z3_mk_fpa_is_nan(g_context, b);
@@ -347,6 +384,7 @@ Z3_ast _sym_build_float_unordered_less_equal(Z3_ast a, Z3_ast b) {
 }
 
 Z3_ast _sym_build_float_unordered_equal(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast checks[3];
   checks[0] = Z3_mk_fpa_is_nan(g_context, a);
   checks[1] = Z3_mk_fpa_is_nan(g_context, b);
@@ -355,6 +393,7 @@ Z3_ast _sym_build_float_unordered_equal(Z3_ast a, Z3_ast b) {
 }
 
 Z3_ast _sym_build_float_unordered_not_equal(Z3_ast a, Z3_ast b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   Z3_ast checks[3];
   checks[0] = Z3_mk_fpa_is_nan(g_context, a);
   checks[1] = Z3_mk_fpa_is_nan(g_context, b);
@@ -365,12 +404,14 @@ Z3_ast _sym_build_float_unordered_not_equal(Z3_ast a, Z3_ast b) {
 Z3_ast _sym_build_sext(Z3_ast expr, uint8_t bits) {
   if (expr == nullptr)
     return nullptr;
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_sign_ext(g_context, bits, expr));
 }
 
 Z3_ast _sym_build_zext(Z3_ast expr, uint8_t bits) {
   if (expr == nullptr)
     return nullptr;
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_zero_ext(g_context, bits, expr));
 }
 
@@ -378,10 +419,12 @@ Z3_ast _sym_build_trunc(Z3_ast expr, uint8_t bits) {
   if (expr == nullptr)
     return nullptr;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_extract(g_context, bits - 1, 0, expr));
 }
 
 Z3_ast _sym_build_int_to_float(Z3_ast value, int is_double, int is_signed) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   auto *sort = FSORT(is_double);
   Z3_inc_ref(g_context, (Z3_ast)sort);
   auto *result = registerExpression(
@@ -393,6 +436,7 @@ Z3_ast _sym_build_int_to_float(Z3_ast value, int is_double, int is_signed) {
 }
 
 Z3_ast _sym_build_float_to_float(Z3_ast expr, int to_double) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   auto *sort = FSORT(to_double);
   Z3_inc_ref(g_context, (Z3_ast)sort);
   auto *result = registerExpression(
@@ -405,6 +449,7 @@ Z3_ast _sym_build_bits_to_float(Z3_ast expr, int to_double) {
   if (expr == nullptr)
     return nullptr;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   auto *sort = FSORT(to_double);
   Z3_inc_ref(g_context, (Z3_ast)sort);
   auto *result = registerExpression(Z3_mk_fpa_to_fp_bv(g_context, expr, sort));
@@ -415,15 +460,18 @@ Z3_ast _sym_build_bits_to_float(Z3_ast expr, int to_double) {
 Z3_ast _sym_build_float_to_bits(Z3_ast expr) {
   if (expr == nullptr)
     return nullptr;
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_to_ieee_bv(g_context, expr));
 }
 
 Z3_ast _sym_build_float_to_signed_integer(Z3_ast expr, uint8_t bits) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_to_sbv(
       g_context, Z3_mk_fpa_round_toward_zero(g_context), expr, bits));
 }
 
 Z3_ast _sym_build_float_to_unsigned_integer(Z3_ast expr, uint8_t bits) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_fpa_to_ubv(
       g_context, Z3_mk_fpa_round_toward_zero(g_context), expr, bits));
 }
@@ -431,6 +479,7 @@ Z3_ast _sym_build_float_to_unsigned_integer(Z3_ast expr, uint8_t bits) {
 Z3_ast _sym_build_bool_to_bit(Z3_ast expr) {
   if (expr == nullptr)
     return nullptr;
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return _sym_build_ite(expr, _sym_build_integer(1, 1),
                         _sym_build_integer(0, 1));
 }
@@ -440,6 +489,7 @@ void _sym_push_path_constraint(Z3_ast constraint, int taken,
   if (constraint == nullptr)
     return;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   constraint = Z3_simplify(g_context, constraint);
   Z3_inc_ref(g_context, constraint);
 
@@ -494,15 +544,18 @@ void _sym_push_path_constraint(Z3_ast constraint, int taken,
 }
 
 SymExpr _sym_concat_helper(SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(Z3_mk_concat(g_context, a, b));
 }
 
 SymExpr _sym_extract_helper(SymExpr expr, size_t first_bit, size_t last_bit) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       Z3_mk_extract(g_context, first_bit, last_bit, expr));
 }
 
 size_t _sym_bits_helper(SymExpr expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   auto *sort = Z3_get_sort(g_context, expr);
   Z3_inc_ref(g_context, (Z3_ast)sort);
   auto result = Z3_get_bv_sort_size(g_context, sort);
@@ -517,10 +570,12 @@ void _sym_notify_basic_block(uintptr_t) {}
 
 /* Debugging */
 const char *_sym_expr_to_string(SymExpr expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return Z3_ast_to_string(g_context, expr);
 }
 
 bool _sym_feasible(SymExpr expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   expr = Z3_simplify(g_context, expr);
   Z3_inc_ref(g_context, expr);
 
@@ -535,6 +590,7 @@ bool _sym_feasible(SymExpr expr) {
 
 /* Garbage collection */
 void _sym_collect_garbage() {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   if (allocatedExpressions.size() < g_config.garbageCollectionThreshold)
     return;
 

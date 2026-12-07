@@ -34,6 +34,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <unordered_set>
 #include <variant>
 
@@ -78,7 +79,7 @@ z3::context *g_z3_context;
 namespace {
 
 /// Indicate whether the runtime has been initialized.
-std::atomic_flag g_initialized = ATOMIC_FLAG_INIT;
+std::once_flag g_init_once;
 
 /// A mapping of all expressions that we have ever received from QSYM to the
 /// corresponding shared pointers on the heap.
@@ -163,41 +164,41 @@ namespace fs = std::experimental::filesystem;
 #endif
 
 void _sym_initialize(void) {
-  if (g_initialized.test_and_set())
-    return;
+  std::call_once(g_init_once, []() {
+    loadConfig();
+    initLibcWrappers();
+    std::cerr << "This is SymCC running with the QSYM backend" << std::endl;
+    if (std::holds_alternative<NoInput>(g_config.input)) {
+      std::cerr
+          << "Performing fully concrete execution (i.e., without symbolic input)"
+          << std::endl;
+      return;
+    }
 
-  loadConfig();
-  initLibcWrappers();
-  std::cerr << "This is SymCC running with the QSYM backend" << std::endl;
-  if (std::holds_alternative<NoInput>(g_config.input)) {
-    std::cerr
-        << "Performing fully concrete execution (i.e., without symbolic input)"
-        << std::endl;
-    return;
-  }
+    // Check the output directory
+    if (!fs::exists(g_config.outputDir) ||
+        !fs::is_directory(g_config.outputDir)) {
+      std::cerr << "Error: the output directory " << g_config.outputDir
+                << " (configurable via SYMCC_OUTPUT_DIR) does not exist."
+                << std::endl;
+      exit(-1);
+    }
 
-  // Check the output directory
-  if (!fs::exists(g_config.outputDir) ||
-      !fs::is_directory(g_config.outputDir)) {
-    std::cerr << "Error: the output directory " << g_config.outputDir
-              << " (configurable via SYMCC_OUTPUT_DIR) does not exist."
-              << std::endl;
-    exit(-1);
-  }
+    if (g_config.randomSeed) {
+      z3::set_param("smt.random_seed",
+                    std::to_string(g_config.randomSeed.value()).c_str());
+    }
 
-  if (g_config.randomSeed) {
-    z3::set_param("smt.random_seed",
-                  std::to_string(g_config.randomSeed.value()).c_str());
-  }
-
-  g_z3_context = new z3::context{};
-  g_enhanced_solver = new EnhancedQsymSolver{};
-  g_solver = g_enhanced_solver; // for QSYM-internal use
-  g_expr_builder = g_config.pruning ? PruneExprBuilder::create()
-                                    : SymbolicExprBuilder::create();
+    g_z3_context = new z3::context{};
+    g_enhanced_solver = new EnhancedQsymSolver{};
+    g_solver = g_enhanced_solver; // for QSYM-internal use
+    g_expr_builder = g_config.pruning ? PruneExprBuilder::create()
+                                      : SymbolicExprBuilder::create();
+  });
 }
 
 SymExpr _sym_build_integer(uint64_t value, uint8_t bits) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   // QSYM's API takes uintptr_t, so we need to be careful when compiling for
   // 32-bit systems: the compiler would helpfully truncate our uint64_t to fit
   // into 32 bits.
@@ -216,35 +217,42 @@ SymExpr _sym_build_integer(uint64_t value, uint8_t bits) {
 }
 
 SymExpr _sym_build_integer128(uint64_t high, uint64_t low) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   std::array<uint64_t, 2> words = {low, high};
   return registerExpression(g_expr_builder->createConstant({128, words}, 128));
 }
 
 SymExpr _sym_build_integer_from_buffer(void *buffer, unsigned num_bits) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   assert(num_bits % 64 == 0);
   return registerExpression(g_expr_builder->createConstant(
       {num_bits, num_bits / 64, (uint64_t *)buffer}, num_bits));
 }
 
 SymExpr _sym_build_null_pointer() {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       g_expr_builder->createConstant(0, sizeof(uintptr_t) * 8));
 }
 
 SymExpr _sym_build_true() {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createTrue());
 }
 
 SymExpr _sym_build_false() {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createFalse());
 }
 
 SymExpr _sym_build_bool(bool value) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createBool(value));
 }
 
 #define DEF_BINARY_EXPR_BUILDER(name, qsymName)                                \
   SymExpr _sym_build_##name(SymExpr a, SymExpr b) {                            \
+    std::lock_guard<std::recursive_mutex> lock(runtimeMutex());                \
     return registerExpression(g_expr_builder->create##qsymName(                \
         allocatedExpressions.at(a), allocatedExpressions.at(b)));              \
   }
@@ -282,16 +290,19 @@ DEF_BINARY_EXPR_BUILDER(xor, Xor)
 #undef DEF_BINARY_EXPR_BUILDER
 
 SymExpr _sym_build_neg(SymExpr expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       g_expr_builder->createNeg(allocatedExpressions.at(expr)));
 }
 
 SymExpr _sym_build_not(SymExpr expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       g_expr_builder->createNot(allocatedExpressions.at(expr)));
 }
 
 SymExpr _sym_build_ite(SymExpr cond, SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createIte(
       allocatedExpressions.at(cond), allocatedExpressions.at(a),
       allocatedExpressions.at(b)));
@@ -301,6 +312,7 @@ SymExpr _sym_build_sext(SymExpr expr, uint8_t bits) {
   if (expr == nullptr)
     return nullptr;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createSExt(
       allocatedExpressions.at(expr), bits + expr->bits()));
 }
@@ -309,6 +321,7 @@ SymExpr _sym_build_zext(SymExpr expr, uint8_t bits) {
   if (expr == nullptr)
     return nullptr;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createZExt(
       allocatedExpressions.at(expr), bits + expr->bits()));
 }
@@ -317,6 +330,7 @@ SymExpr _sym_build_trunc(SymExpr expr, uint8_t bits) {
   if (expr == nullptr)
     return nullptr;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       g_expr_builder->createTrunc(allocatedExpressions.at(expr), bits));
 }
@@ -326,30 +340,38 @@ void _sym_push_path_constraint(SymExpr constraint, int taken,
   if (constraint == nullptr)
     return;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   g_solver->addJcc(allocatedExpressions.at(constraint), taken != 0, site_id);
 }
 
 SymExpr _sym_get_input_byte(size_t offset, uint8_t value) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   g_enhanced_solver->pushInputByte(offset, value);
   return registerExpression(g_expr_builder->createRead(offset));
 }
 
 SymExpr _sym_concat_helper(SymExpr a, SymExpr b) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createConcat(
       allocatedExpressions.at(a), allocatedExpressions.at(b)));
 }
 
 SymExpr _sym_extract_helper(SymExpr expr, size_t first_bit, size_t last_bit) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createExtract(
       allocatedExpressions.at(expr), last_bit, first_bit - last_bit + 1));
 }
 
-size_t _sym_bits_helper(SymExpr expr) { return expr->bits(); }
+size_t _sym_bits_helper(SymExpr expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  return expr->bits();
+}
 
 SymExpr _sym_build_bool_to_bit(SymExpr expr) {
   if (expr == nullptr)
     return nullptr;
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       g_expr_builder->boolToBit(allocatedExpressions.at(expr), 1));
 }
@@ -365,6 +387,7 @@ SymExpr _sym_build_bool_to_bit(SymExpr expr) {
 // them.
 
 SymExpr _sym_build_float(double, int is_double) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   // We create an all-zeros bit vector, mainly to capture the length of the
   // value. This is compatible with our dummy implementation of
   // _sym_build_float_to_bits.
@@ -412,14 +435,23 @@ UNSUPPORTED(SymExpr _sym_build_float_to_unsigned_integer(SymExpr, uint8_t))
 //
 
 void _sym_notify_call(uintptr_t site_id) {
+  if (std::holds_alternative<NoInput>(g_config.input))
+    return;
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   g_call_stack_manager.visitCall(site_id);
 }
 
 void _sym_notify_ret(uintptr_t site_id) {
+  if (std::holds_alternative<NoInput>(g_config.input))
+    return;
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   g_call_stack_manager.visitRet(site_id);
 }
 
 void _sym_notify_basic_block(uintptr_t site_id) {
+  if (std::holds_alternative<NoInput>(g_config.input))
+    return;
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   g_call_stack_manager.visitBasicBlock(site_id);
 }
 
@@ -428,8 +460,9 @@ void _sym_notify_basic_block(uintptr_t site_id) {
 //
 
 const char *_sym_expr_to_string(SymExpr expr) {
-  static char buffer[4096];
+  thread_local char buffer[4096];
 
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   auto expr_string = expr->toString();
   auto copied = expr_string.copy(
       buffer, std::min(expr_string.length(), sizeof(buffer) - 1));
@@ -439,6 +472,7 @@ const char *_sym_expr_to_string(SymExpr expr) {
 }
 
 bool _sym_feasible(SymExpr expr) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   expr->simplify();
 
   g_solver->push();
@@ -454,6 +488,7 @@ bool _sym_feasible(SymExpr expr) {
 //
 
 void _sym_collect_garbage() {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   if (allocatedExpressions.size() < g_config.garbageCollectionThreshold)
     return;
 
@@ -489,5 +524,6 @@ void _sym_collect_garbage() {
 //
 
 void symcc_set_test_case_handler(TestCaseHandler handler) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   g_test_case_handler = handler;
 }
