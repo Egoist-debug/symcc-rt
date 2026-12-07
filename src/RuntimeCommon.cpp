@@ -27,6 +27,7 @@
 #include "Config.h"
 #include "GarbageCollection.h"
 #include "RuntimeCommon.h"
+#include "SelectiveInput.h"
 #include "Shadow.h"
 
 namespace {
@@ -477,8 +478,10 @@ SymExpr _sym_build_funnel_shift_left(SymExpr a, SymExpr b, SymExpr c) {
   size_t bits = _sym_bits_helper(c);
   SymExpr concat = _sym_concat_helper(a, b);
   SymExpr shift = _sym_build_unsigned_rem(c, _sym_build_integer(bits, bits));
+  SymExpr shiftExt = _sym_build_zext(shift, static_cast<uint8_t>(bits));
 
-  return _sym_extract_helper(_sym_build_shift_left(concat, shift), 0, bits);
+  return _sym_extract_helper(_sym_build_shift_left(concat, shiftExt),
+                             2 * bits - 1, bits);
 }
 
 SymExpr _sym_build_funnel_shift_right(SymExpr a, SymExpr b, SymExpr c) {
@@ -486,9 +489,10 @@ SymExpr _sym_build_funnel_shift_right(SymExpr a, SymExpr b, SymExpr c) {
   size_t bits = _sym_bits_helper(c);
   SymExpr concat = _sym_concat_helper(a, b);
   SymExpr shift = _sym_build_unsigned_rem(c, _sym_build_integer(bits, bits));
+  SymExpr shiftExt = _sym_build_zext(shift, static_cast<uint8_t>(bits));
 
-  return _sym_extract_helper(_sym_build_logical_shift_right(concat, shift), 0,
-                             bits);
+  return _sym_extract_helper(_sym_build_logical_shift_right(concat, shiftExt),
+                             bits - 1, 0);
 }
 
 SymExpr _sym_build_abs(SymExpr expr) {
@@ -509,12 +513,40 @@ void _sym_make_symbolic(const void *data, size_t byte_length,
     return;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  g_has_symbolic_shadow.store(true, std::memory_order_release);
-  ReadWriteShadow shadow(data, byte_length);
   const uint8_t *data_bytes = reinterpret_cast<const uint8_t *>(data);
-  std::generate(shadow.begin(), shadow.end(), [&, i = 0]() mutable {
-    return _sym_get_input_byte(input_offset++, data_bytes[i++]);
-  });
+  SelectiveInput &selective = selectiveInput();
+  selective.ingestBytes(input_offset, data_bytes, byte_length);
+
+  bool anySymbolic = false;
+  for (size_t i = 0; i < byte_length; ++i) {
+    const size_t offset = input_offset + i;
+    _sym_record_input_byte(offset, data_bytes[i]);
+    if (selective.isOffsetSymbolic(offset)) {
+      anySymbolic = true;
+    }
+  }
+
+  if (anySymbolic) {
+    g_has_symbolic_shadow.store(true, std::memory_order_release);
+  }
+
+  if (anySymbolic || g_has_symbolic_shadow.load(std::memory_order_acquire)) {
+    ReadWriteShadow shadow(data, byte_length);
+    size_t i = 0;
+    for (SymExpr &byteShadow : shadow) {
+      const size_t offset = input_offset + i;
+      const uint8_t concreteByte = data_bytes[i];
+      ++i;
+      if (selective.isOffsetSymbolic(offset)) {
+        selective.recordSymbolicOffset(offset);
+        byteShadow = _sym_get_input_byte(offset, concreteByte);
+      } else {
+        byteShadow = nullptr;
+      }
+    }
+  }
+
+  selective.flushStatsIfEnabled(false);
 }
 
 void symcc_make_symbolic(const void *start, size_t byte_length) {

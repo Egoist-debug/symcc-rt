@@ -4,7 +4,7 @@ function add_runtime_sources()
                  "-Wmissing-format-attribute", "-Wformat-nonliteral")
     
     add_includedirs("include")
-    add_files("src/Config.cpp", "src/RuntimeCommon.cpp", "src/LibcWrappers.cpp", "src/Shadow.cpp", "src/GarbageCollection.cpp")
+    add_files("src/Config.cpp", "src/SelectiveInput.cpp", "src/RuntimeCommon.cpp", "src/LibcWrappers.cpp", "src/Shadow.cpp", "src/GarbageCollection.cpp")
     
     if get_config("backend") == "qsym" then
         local llvm_prefix = get_config("symcc_llvm_prefix")

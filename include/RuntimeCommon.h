@@ -181,8 +181,10 @@ SymExpr _sym_get_return_expression(void);
 void _sym_push_path_constraint(nullable SymExpr constraint, int taken,
                                uintptr_t site_id);
 SymExpr _sym_get_input_byte(size_t offset, uint8_t concrete_value);
+void _sym_record_input_byte(size_t offset, uint8_t concrete_value);
 void _sym_make_symbolic(const void *data, size_t byte_length,
                         size_t input_offset);
+void _sym_flush_selective_stats(void);
 
 /*
  * Memory management

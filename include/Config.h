@@ -16,9 +16,25 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
+
+/// Half-open byte offset interval [start, end).
+struct ByteRange {
+  size_t start = 0;
+  size_t end = 0;
+};
+
+/// Selective symbolization modes for structured DST1/DNS inputs.
+enum class SelectiveMode {
+  All,
+  Dst1ResponseRdata,
+  Dst1ResponseSections,
+  Dst1ResponseFull,
+};
 
 /// Marker struct for fully concrete execution.
 struct NoInput {};
@@ -70,6 +86,30 @@ struct Config {
   /// 2GB on most workloads because requiring that amount of memory per core
   /// participating in the analysis seems reasonable.
   size_t garbageCollectionThreshold = 5'000'000;
+
+  /// Raw SYMCC_SYMBOLIC_RANGES specification (empty when unset).
+  std::string symbolicRangesRaw = "";
+
+  /// Whether SYMCC_SYMBOLIC_RANGES was explicitly configured.
+  bool hasSymbolicRanges = false;
+
+  /// Normalized sorted, non-overlapping half-open symbolic byte intervals.
+  std::vector<ByteRange> symbolicRanges;
+
+  /// Automatic selective symbolization mode (SYMCC_SELECTIVE_MODE).
+  SelectiveMode selectiveMode = SelectiveMode::All;
+
+  /// Optional 0-based response index filter (SYMCC_SELECTIVE_RESPONSE_INDEX).
+  std::vector<size_t> selectiveResponseIndices;
+
+  /// Optional JSON stats output path (SYMCC_SELECTIVE_STATS_FILE).
+  std::string selectiveStatsFile = "";
+
+  /// Opt-in debug diagnostics (SYMCC_SELECTIVE_DEBUG).
+  bool selectiveDebug = false;
+
+  /// Optional per-query Z3 solver timeout in milliseconds (SYMCC_SOLVER_TIMEOUT_MS).
+  std::optional<unsigned> solverTimeoutMs = std::nullopt;
 };
 
 /// The global configuration object.

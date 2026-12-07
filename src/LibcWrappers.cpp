@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include "Config.h"
+#include "SelectiveInput.h"
 #include "Shadow.h"
 #include <Runtime.h>
 
@@ -134,6 +135,8 @@ void maybeSetInputFile(const char *path, int fd) {
   if (!matchesConfiguredInputPath(path))
     return;
 
+  selectiveInput().preloadFileIfUnloaded(path);
+
   std::lock_guard<std::recursive_mutex> ioLock(inputIoMutex());
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   if (inputFileDescriptor.load(std::memory_order_acquire) != -1)
@@ -143,6 +146,23 @@ void maybeSetInputFile(const char *path, int fd) {
 
   inputFileDescriptor.store(fd, std::memory_order_release);
   inputOffset = 0;
+}
+
+SymExpr symbolizeSingleInputByteLocked(uint8_t concreteByte) {
+  const size_t offset = static_cast<size_t>(inputOffset++);
+  SelectiveInput &selective = selectiveInput();
+  selective.ingestByte(offset, concreteByte);
+  _sym_record_input_byte(offset, concreteByte);
+
+  SymExpr ret = nullptr;
+  if (selective.isOffsetSymbolic(offset)) {
+    g_has_symbolic_shadow.store(true, std::memory_order_release);
+    selective.recordSymbolicOffset(offset);
+    ret = _sym_build_zext(_sym_get_input_byte(offset, concreteByte),
+                          sizeof(int) * 8 - 8);
+  }
+  selective.flushStatsIfEnabled(false);
+  return ret;
 }
 
 } // namespace
@@ -534,8 +554,8 @@ int SYM(getc)(FILE *stream) {
 
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
     if (isSymbolicInputFd(fd))
-      _sym_set_return_expression(_sym_build_zext(
-          _sym_get_input_byte(inputOffset++, result), sizeof(int) * 8 - 8));
+      _sym_set_return_expression(
+          symbolizeSingleInputByteLocked(static_cast<uint8_t>(result)));
     else
       _sym_set_return_expression(nullptr);
     return result;
@@ -559,8 +579,8 @@ int SYM(fgetc)(FILE *stream) {
 
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
     if (isSymbolicInputFd(fd))
-      _sym_set_return_expression(_sym_build_zext(
-          _sym_get_input_byte(inputOffset++, result), sizeof(int) * 8 - 8));
+      _sym_set_return_expression(
+          symbolizeSingleInputByteLocked(static_cast<uint8_t>(result)));
     else
       _sym_set_return_expression(nullptr);
     return result;

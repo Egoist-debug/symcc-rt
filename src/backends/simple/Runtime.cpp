@@ -32,6 +32,7 @@
 #include "Config.h"
 #include "GarbageCollection.h"
 #include "LibcWrappers.h"
+#include "SelectiveInput.h"
 #include "Shadow.h"
 
 #ifndef NDEBUG
@@ -116,6 +117,7 @@ void _sym_initialize(void) {
 
     loadConfig();
     initLibcWrappers();
+    initSelectiveInput();
     std::cerr << "This is SymCC running with the simple backend" << std::endl
               << "For anything but debugging SymCC itself, you will want to use "
                  "the QSYM backend instead (see README.md for build instructions)"
@@ -187,20 +189,22 @@ Z3_ast _sym_build_float(double value, int is_double) {
   return result;
 }
 
+void _sym_record_input_byte(size_t, uint8_t) {}
+
 Z3_ast _sym_get_input_byte(size_t offset, uint8_t) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   static std::vector<SymExpr> stdinBytes;
 
-  if (offset < stdinBytes.size())
-    return stdinBytes[offset];
+  if (offset >= stdinBytes.size()) {
+    stdinBytes.resize(offset + 1, nullptr);
+  }
 
-  auto varName = "stdin" + std::to_string(stdinBytes.size());
-  auto *var = build_variable(varName.c_str(), 8);
+  if (stdinBytes[offset] == nullptr) {
+    auto varName = "stdin" + std::to_string(offset);
+    stdinBytes[offset] = build_variable(varName.c_str(), 8);
+  }
 
-  stdinBytes.resize(offset);
-  stdinBytes.push_back(var);
-
-  return var;
+  return stdinBytes[offset];
 }
 
 Z3_ast _sym_build_null_pointer(void) {
@@ -490,6 +494,7 @@ void _sym_push_path_constraint(Z3_ast constraint, int taken,
     return;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  selectiveInput().recordConstraint(0);
   constraint = Z3_simplify(g_context, constraint);
   Z3_inc_ref(g_context, constraint);
 
@@ -526,6 +531,7 @@ void _sym_push_path_constraint(Z3_ast constraint, int taken,
     fprintf(g_log, "Found diverging input:\n%s\n",
             Z3_model_to_string(g_context, model));
     Z3_model_dec_ref(g_context, model);
+    selectiveInput().recordTestcaseGenerated(0);
   } else {
     fprintf(g_log, "Can't find a diverging input at this point\n");
   }

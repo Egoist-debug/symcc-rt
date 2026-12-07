@@ -65,6 +65,7 @@
 // Runtime
 #include <Config.h>
 #include <LibcWrappers.h>
+#include <SelectiveInput.h>
 #include <Shadow.h>
 
 namespace qsym {
@@ -126,6 +127,11 @@ class EnhancedQsymSolver : public qsym::Solver {
 public:
   EnhancedQsymSolver()
       : qsym::Solver("/dev/null", g_config.outputDir, g_config.aflCoverageMap) {
+    if (g_config.solverTimeoutMs.has_value()) {
+      z3::params p(context_);
+      p.set(":timeout", *g_config.solverTimeoutMs);
+      solver_.set(p);
+    }
   }
 
   void pushInputByte(size_t offset, uint8_t value) {
@@ -134,6 +140,8 @@ public:
 
     inputs_[offset] = value;
   }
+
+  uint64_t solvingTimeUs() const { return solving_time_; }
 
   void saveValues(const std::string &suffix) override {
     if (auto handler = g_test_case_handler) {
@@ -148,6 +156,7 @@ public:
     } else {
       Solver::saveValues(suffix);
     }
+    selectiveInput().recordTestcaseGenerated(solving_time_);
   }
 };
 
@@ -167,6 +176,7 @@ void _sym_initialize(void) {
   std::call_once(g_init_once, []() {
     loadConfig();
     initLibcWrappers();
+    initSelectiveInput();
     std::cerr << "This is SymCC running with the QSYM backend" << std::endl;
     if (std::holds_alternative<NoInput>(g_config.input)) {
       std::cerr
@@ -192,6 +202,7 @@ void _sym_initialize(void) {
     g_z3_context = new z3::context{};
     g_enhanced_solver = new EnhancedQsymSolver{};
     g_solver = g_enhanced_solver; // for QSYM-internal use
+    selectiveInput().seedPreloadedBytesToSolver();
     g_expr_builder = g_config.pruning ? PruneExprBuilder::create()
                                       : SymbolicExprBuilder::create();
   });
@@ -342,11 +353,22 @@ void _sym_push_path_constraint(SymExpr constraint, int taken,
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   g_solver->addJcc(allocatedExpressions.at(constraint), taken != 0, site_id);
+  selectiveInput().recordConstraint(
+      g_enhanced_solver != nullptr ? g_enhanced_solver->solvingTimeUs() : 0);
+}
+
+void _sym_record_input_byte(size_t offset, uint8_t value) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  if (g_enhanced_solver != nullptr) {
+    g_enhanced_solver->pushInputByte(offset, value);
+  }
 }
 
 SymExpr _sym_get_input_byte(size_t offset, uint8_t value) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  g_enhanced_solver->pushInputByte(offset, value);
+  if (g_enhanced_solver != nullptr) {
+    g_enhanced_solver->pushInputByte(offset, value);
+  }
   return registerExpression(g_expr_builder->createRead(offset));
 }
 
