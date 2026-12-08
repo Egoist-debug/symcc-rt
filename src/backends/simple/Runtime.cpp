@@ -96,6 +96,13 @@ SymExpr build_variable(const char *name, uint8_t bits) {
 /// The set of all expressions we have ever passed to client code.
 std::set<SymExpr> allocatedExpressions;
 
+struct PendingConstraint {
+  SymExpr constraint;
+  int taken;
+  uintptr_t siteId;
+};
+std::vector<PendingConstraint> pendingConstraints;
+
 SymExpr registerExpression(SymExpr expr) {
   if (allocatedExpressions.count(expr) == 0) {
     // We don't know this expression yet. Record it and increase the reference
@@ -190,6 +197,22 @@ Z3_ast _sym_build_float(double value, int is_double) {
 }
 
 void _sym_record_input_byte(size_t, uint8_t) {}
+
+void _sym_publish_pending_candidates(void) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  if (!selectiveInput().inputRejected() &&
+      !selectiveInput().candidatesReady()) {
+    return;
+  }
+  auto pending = std::move(pendingConstraints);
+  pendingConstraints.clear();
+  for (const auto &entry : pending) {
+    if (!selectiveInput().inputRejected()) {
+      _sym_push_path_constraint(entry.constraint, entry.taken, entry.siteId);
+    }
+    Z3_dec_ref(g_context, entry.constraint);
+  }
+}
 
 Z3_ast _sym_get_input_byte(size_t offset, uint8_t) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
@@ -494,6 +517,14 @@ void _sym_push_path_constraint(Z3_ast constraint, int taken,
     return;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  if (selectiveInput().inputRejected()) {
+    return;
+  }
+  if (!selectiveInput().candidatesReady()) {
+    Z3_inc_ref(g_context, constraint);
+    pendingConstraints.push_back({constraint, taken, site_id});
+    return;
+  }
   selectiveInput().recordConstraint(0);
   constraint = Z3_simplify(g_context, constraint);
   Z3_inc_ref(g_context, constraint);

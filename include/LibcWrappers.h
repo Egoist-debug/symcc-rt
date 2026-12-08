@@ -22,4 +22,7 @@
 /// to symbolic input.
 void initLibcWrappers();
 
+/// Finish selective input from a closed stdin pipe without waiting for a writer.
+void finishClosedStdinInput();
+
 #endif

@@ -16,6 +16,7 @@
 #ifndef SELECTIVE_INPUT_H
 #define SELECTIVE_INPUT_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -34,9 +35,29 @@ public:
   /// Preload a configured FileInput path outside inputIoMutex()/runtimeMutex().
   void preloadFileIfUnloaded(const char *path);
 
+  /// Return true if input bytes were preloaded from a regular file.
+  bool isPreloaded() const {
+    return preloaded_.load(std::memory_order_acquire);
+  }
+
+  bool inputRejected() const {
+    return dst1Failed_.load(std::memory_order_acquire);
+  }
+
+  /// Candidates from selective streams are published only after validation/EOF.
+  bool candidatesReady() const;
+
   /// Seed all preloaded concrete input bytes into the active solver backend
   /// before any symbolic branch can emit a candidate.
   void seedPreloadedBytesToSolver();
+
+  /// Record that raw fd EOF is already known for the upcoming ingest batch
+  /// (caller holds runtimeMutex()).
+  void markStreamEofHint();
+
+  /// Notify that the symbolic input stream reached EOF (caller holds
+  /// runtimeMutex()).
+  void notifyStreamEof();
 
   /// Record ingested input bytes (caller holds runtimeMutex()).
   void ingestBytes(size_t offset, const void *data, size_t length);
@@ -65,12 +86,25 @@ public:
   void flushStatsIfEnabled(bool force = false);
 
 private:
+  enum class Dst1StreamStage {
+    Header,
+    RespDnsHeader,
+    RespQuestions,
+    RespRrName,
+    RespRrHeader,
+    RespFinish,
+    PostPayload,
+    Complete,
+    Failed,
+  };
+
   void preloadPathLockedFree(const std::string &path, int fdOverride);
-  void spoolAndPreloadPipeStdinLockedFree();
   void resolveStaticOrPreloaded(std::vector<uint8_t> bytes, bool preloaded,
                                 bool tooLarge, bool readError);
   void seedPreloadedBytesToSolverLocked();
-  void tryResolveBufferedDst1();
+  void resetDst1StreamParser();
+  void failDst1Stream(const std::string &errorCode);
+  void advanceStreamingDst1(bool eofKnown);
   void computeFinalIntervals();
   void warnOnce(const std::string &message);
   void addMergedInterval(std::vector<ByteRange> &intervals, size_t start,
@@ -80,13 +114,23 @@ private:
                       size_t offset) const;
 
   bool initialized_ = false;
-  bool preloaded_ = false;
-  bool preloadedAttempted_ = false;
+  std::atomic<bool> preloaded_{false};
+  std::atomic<bool> preloadedAttempted_{false};
   bool seededToSolver_ = false;
   bool dst1Resolved_ = false;
-  bool dst1Failed_ = false;
+  std::atomic<bool> dst1Failed_{false};
+  bool streamEofKnown_ = false;
   bool warned_ = false;
   bool dirty_ = false;
+
+  Dst1StreamStage streamStage_ = Dst1StreamStage::Header;
+  bool streamHasExpectedTotal_ = false;
+  size_t streamExpectedTotal_ = 0;
+  std::vector<ByteRange> streamResponseSpans_;
+  size_t streamRespIdx_ = 0;
+  size_t streamRespPos_ = 0;
+  size_t streamRemainingQuestions_ = 0;
+  size_t streamRemainingRRs_ = 0;
 
   std::string parseError_;
   std::vector<uint8_t> buffer_;

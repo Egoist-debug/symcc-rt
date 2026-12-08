@@ -25,12 +25,12 @@
 #include <mutex>
 #include <sstream>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 #include <variant>
 
 #include "Runtime.h"
 #include "Shadow.h"
+#include "LibcWrappers.h"
 
 namespace {
 
@@ -47,34 +47,50 @@ uint16_t readU16BE(const uint8_t *p) {
          static_cast<uint16_t>(p[1]);
 }
 
-bool skipDnsName(const uint8_t *pkt, size_t len, size_t *posIo) {
+enum class NameSkipStatus {
+  Ok,
+  NeedMore,
+  Invalid,
+};
+
+NameSkipStatus trySkipDnsNamePrefix(const uint8_t *pkt, size_t availLen,
+                                    size_t pktLen, size_t *posIo) {
   size_t pos = *posIo;
   size_t steps = 0;
-  while (pos < len && steps < len) {
+  while (pos < pktLen && steps < pktLen) {
+    if (pos >= availLen) {
+      return NameSkipStatus::NeedMore;
+    }
     const uint8_t label = pkt[pos];
     if (label == 0) {
-      *posIo = pos + 1;
-      return true;
+      *posIo = pos + 1U;
+      return NameSkipStatus::Ok;
     }
     const uint8_t tag = label & 0xC0U;
     if (tag == 0xC0U) {
-      if (pos + 2 > len) {
-        return false;
+      if (pos + 2U > pktLen) {
+        return NameSkipStatus::Invalid;
       }
-      *posIo = pos + 2;
-      return true;
+      if (pos + 2U > availLen) {
+        return NameSkipStatus::NeedMore;
+      }
+      *posIo = pos + 2U;
+      return NameSkipStatus::Ok;
     }
     if (tag != 0) {
-      return false;
+      return NameSkipStatus::Invalid;
     }
     const size_t labelLen = static_cast<size_t>(label);
-    if (labelLen > 63U || pos + 1U + labelLen > len) {
-      return false;
+    if (labelLen > 63U || pos + 1U + labelLen > pktLen) {
+      return NameSkipStatus::Invalid;
+    }
+    if (pos + 1U + labelLen > availLen) {
+      return NameSkipStatus::NeedMore;
     }
     pos += 1U + labelLen;
     ++steps;
   }
-  return false;
+  return NameSkipStatus::Invalid;
 }
 
 bool indexSelected(const std::vector<size_t> &filter, size_t idx) {
@@ -82,195 +98,6 @@ bool indexSelected(const std::vector<size_t> &filter, size_t idx) {
     return true;
   }
   return std::binary_search(filter.begin(), filter.end(), idx);
-}
-
-enum class Dst1ParseStatus {
-  Ok,
-  NeedMoreData,
-  Invalid,
-};
-
-struct Dst1ParseResult {
-  Dst1ParseStatus status = Dst1ParseStatus::Invalid;
-  std::vector<ByteRange> intervals;
-  std::string error;
-};
-
-Dst1ParseResult parseDst1Intervals(const uint8_t *buf, size_t len,
-                                   SelectiveMode mode,
-                                   const std::vector<size_t> &indexFilter,
-                                   bool eofKnown) {
-  Dst1ParseResult out;
-  if (len < 4) {
-    if (eofKnown) {
-      out.error = "input_shorter_than_dst1_magic";
-      return out;
-    }
-    out.status = Dst1ParseStatus::NeedMoreData;
-    return out;
-  }
-
-  if (std::memcmp(buf, "DST1", 4) != 0) {
-    out.error = "invalid_dst1_magic";
-    return out;
-  }
-
-  if (len < 10) {
-    if (eofKnown) {
-      out.error = "truncated_dst1_header";
-      return out;
-    }
-    out.status = Dst1ParseStatus::NeedMoreData;
-    return out;
-  }
-
-  const size_t respCount = static_cast<size_t>(buf[4]);
-  const uint8_t reserved = buf[5];
-  if (reserved != 0) {
-    out.error = "invalid_dst1_reserved_byte";
-    return out;
-  }
-  if (respCount == 0 || respCount > kMaxDst1Responses) {
-    out.error = "invalid_dst1_response_count";
-    return out;
-  }
-
-  const size_t headerLen = 10U + 2U * respCount;
-  if (len < headerLen) {
-    if (eofKnown) {
-      out.error = "truncated_dst1_length_table";
-      return out;
-    }
-    out.status = Dst1ParseStatus::NeedMoreData;
-    return out;
-  }
-
-  const size_t clientQueryLen = static_cast<size_t>(readU16LE(buf + 6));
-  const size_t postCheckQueryLen = static_cast<size_t>(readU16LE(buf + 8));
-  if (clientQueryLen == 0) {
-    out.error = "empty_dst1_client_query";
-    return out;
-  }
-
-  size_t expectedTotal = headerLen;
-  if (expectedTotal > kMaxPreloadBytes ||
-      clientQueryLen > kMaxPreloadBytes - expectedTotal) {
-    out.error = "dst1_length_overflow";
-    return out;
-  }
-  expectedTotal += clientQueryLen;
-
-  std::vector<ByteRange> responseSpans;
-  responseSpans.reserve(respCount);
-  for (size_t i = 0; i < respCount; ++i) {
-    const size_t rlen = static_cast<size_t>(readU16LE(buf + 10U + 2U * i));
-    if (rlen == 0) {
-      out.error = "empty_dst1_response";
-      return out;
-    }
-    if (rlen > kMaxPreloadBytes - expectedTotal) {
-      out.error = "dst1_response_length_overflow";
-      return out;
-    }
-    responseSpans.push_back(ByteRange{expectedTotal, expectedTotal + rlen});
-    expectedTotal += rlen;
-  }
-
-  if (postCheckQueryLen > kMaxPreloadBytes - expectedTotal) {
-    out.error = "dst1_post_check_length_overflow";
-    return out;
-  }
-  expectedTotal += postCheckQueryLen;
-
-  if (len < expectedTotal) {
-    if (eofKnown) {
-      out.error = "truncated_dst1_payload";
-      return out;
-    }
-    out.status = Dst1ParseStatus::NeedMoreData;
-    return out;
-  }
-  if (len != expectedTotal) {
-    out.error = "dst1_length_mismatch";
-    return out;
-  }
-
-  for (size_t idx = 0; idx < responseSpans.size(); ++idx) {
-    const size_t respStart = responseSpans[idx].start;
-    const size_t respEnd = responseSpans[idx].end;
-    const size_t respLen = respEnd - respStart;
-    const uint8_t *resp = buf + respStart;
-
-    if (respLen < 12U) {
-      out.error = "response_shorter_than_dns_header";
-      return out;
-    }
-
-    const bool selected = indexSelected(indexFilter, idx);
-    if (mode == SelectiveMode::Dst1ResponseFull) {
-      if (selected) {
-        out.intervals.push_back(ByteRange{respStart, respEnd});
-      }
-      continue;
-    }
-
-    const uint16_t qdcount = readU16BE(resp + 4);
-    const uint16_t ancount = readU16BE(resp + 6);
-    const uint16_t nscount = readU16BE(resp + 8);
-    const uint16_t arcount = readU16BE(resp + 10);
-
-    size_t pos = 12U;
-    for (uint16_t q = 0; q < qdcount; ++q) {
-      if (!skipDnsName(resp, respLen, &pos) || pos + 4U > respLen) {
-        out.error = "malformed_dns_question";
-        return out;
-      }
-      pos += 4U;
-    }
-
-    if (mode == SelectiveMode::Dst1ResponseSections) {
-      if (selected && pos < respLen) {
-        out.intervals.push_back(ByteRange{respStart + pos, respEnd});
-      }
-      continue;
-    }
-
-    // Dst1ResponseRdata
-    const size_t totalRRs = static_cast<size_t>(ancount) +
-                            static_cast<size_t>(nscount) +
-                            static_cast<size_t>(arcount);
-    if (totalRRs > respLen) {
-      out.error = "excessive_dns_rr_count";
-      return out;
-    }
-
-    for (size_t rr = 0; rr < totalRRs; ++rr) {
-      if (!skipDnsName(resp, respLen, &pos) || pos + 10U > respLen) {
-        out.error = "malformed_dns_rr_header";
-        return out;
-      }
-      const size_t rdlength = static_cast<size_t>(readU16BE(resp + pos + 8));
-      const size_t rdataStart = pos + 10U;
-      if (rdlength > respLen - rdataStart) {
-        out.error = "truncated_dns_rdata";
-        return out;
-      }
-      if (selected && rdlength > 0) {
-        out.intervals.push_back(
-            ByteRange{respStart + rdataStart,
-                      respStart + rdataStart + rdlength});
-      }
-      pos = rdataStart + rdlength;
-    }
-
-    if (pos != respLen) {
-      out.error = "trailing_bytes_after_dns_rrs";
-      return out;
-    }
-  }
-
-  out.status = Dst1ParseStatus::Ok;
-  return out;
 }
 
 std::vector<ByteRange> intersectIntervals(const std::vector<ByteRange> &a,
@@ -367,11 +194,12 @@ SelectiveInput &selectiveInput() {
 void initSelectiveInput() { selectiveInput().initialize(); }
 
 extern "C" void _sym_flush_selective_stats(void) {
-  if (g_config.selectiveStatsFile.empty()) {
-    return;
-  }
+  finishClosedStdinInput();
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  selectiveInput().flushStatsIfEnabled(true);
+  _sym_publish_pending_candidates();
+  if (!g_config.selectiveStatsFile.empty()) {
+    selectiveInput().flushStatsIfEnabled(true);
+  }
 }
 
 void SelectiveInput::initialize() {
@@ -380,8 +208,8 @@ void SelectiveInput::initialize() {
   }
   initialized_ = true;
 
+  std::atexit(_sym_flush_selective_stats);
   if (!g_config.selectiveStatsFile.empty()) {
-    std::atexit(_sym_flush_selective_stats);
     dirty_ = true;
   }
 
@@ -395,13 +223,8 @@ void SelectiveInput::initialize() {
       preloadPathLockedFree(fileCfg->fileName, -1);
     } else if (std::holds_alternative<StdinInput>(g_config.input)) {
       struct stat st {};
-      if (::fstat(STDIN_FILENO, &st) == 0) {
-        if (S_ISREG(st.st_mode)) {
-          preloadPathLockedFree("", STDIN_FILENO);
-        } else if ((S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) &&
-                   !::isatty(STDIN_FILENO)) {
-          spoolAndPreloadPipeStdinLockedFree();
-        }
+      if (::fstat(STDIN_FILENO, &st) == 0 && S_ISREG(st.st_mode)) {
+        preloadPathLockedFree("", STDIN_FILENO);
       }
     }
   }
@@ -419,7 +242,8 @@ void SelectiveInput::preloadFileIfUnloaded(const char *path) {
 
   {
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-    if (preloadedAttempted_ || dst1Resolved_ || dst1Failed_) {
+    if (preloadedAttempted_.load(std::memory_order_acquire) || dst1Resolved_ ||
+        dst1Failed_) {
       return;
     }
   }
@@ -437,7 +261,8 @@ void SelectiveInput::seedPreloadedBytesToSolver() {
 }
 
 void SelectiveInput::seedPreloadedBytesToSolverLocked() {
-  if (!preloaded_ || seededToSolver_ || buffer_.empty()) {
+  if (!preloaded_.load(std::memory_order_acquire) || seededToSolver_ ||
+      buffer_.empty()) {
     return;
   }
   for (size_t i = 0; i < buffer_.size(); ++i) {
@@ -446,64 +271,27 @@ void SelectiveInput::seedPreloadedBytesToSolverLocked() {
   seededToSolver_ = true;
 }
 
-void SelectiveInput::spoolAndPreloadPipeStdinLockedFree() {
-  int spoolFd = -1;
-#ifdef SYS_memfd_create
-  spoolFd = static_cast<int>(::syscall(SYS_memfd_create, "symcc_stdin_spool", 0U));
-#endif
-  if (spoolFd < 0) {
-    char tmpl[] = "/tmp/symcc_stdin_spool_XXXXXX";
-    spoolFd = ::mkstemp(tmpl);
-    if (spoolFd >= 0) {
-      ::unlink(tmpl);
-    }
-  }
-  if (spoolFd < 0) {
-    return;
-  }
+void SelectiveInput::markStreamEofHint() { streamEofKnown_ = true; }
 
-  std::vector<uint8_t> data;
-  uint8_t chunk[65536];
-  bool tooLarge = false;
-  bool ioErr = false;
-
-  while (true) {
-    const ssize_t n = ::read(STDIN_FILENO, chunk, sizeof(chunk));
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      ioErr = true;
-      break;
-    }
-    if (n == 0) {
-      break;
-    }
-    const size_t count = static_cast<size_t>(n);
-    if (!writeAllPosix(spoolFd, reinterpret_cast<const char *>(chunk), count)) {
-      ioErr = true;
-      break;
-    }
-    if (!tooLarge) {
-      if (data.size() + count > kMaxPreloadBytes) {
-        tooLarge = true;
-        data.clear();
-      } else {
-        data.insert(data.end(), chunk, chunk + count);
-      }
-    }
+bool SelectiveInput::candidatesReady() const {
+  if (inputRejected()) {
+    return false;
   }
-
-  if (::lseek(spoolFd, 0, SEEK_SET) != 0 ||
-      ::dup2(spoolFd, STDIN_FILENO) != STDIN_FILENO) {
-    ::close(spoolFd);
-    return;
+  if (g_config.selectiveMode != SelectiveMode::All) {
+    return dst1Resolved_ && (isPreloaded() || streamEofKnown_);
   }
-  ::close(spoolFd);
+  return !g_config.hasSymbolicRanges || isPreloaded() || streamEofKnown_ ||
+         std::holds_alternative<MemoryInput>(g_config.input);
+}
 
-  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  preloadedAttempted_ = true;
-  resolveStaticOrPreloaded(std::move(data), true, tooLarge, ioErr);
+void SelectiveInput::notifyStreamEof() {
+  streamEofKnown_ = true;
+  if (g_config.selectiveMode != SelectiveMode::All &&
+      !preloaded_.load(std::memory_order_acquire)) {
+    advanceStreamingDst1(true);
+    flushStatsIfEnabled(false);
+  }
+  _sym_publish_pending_candidates();
 }
 
 void SelectiveInput::preloadPathLockedFree(const std::string &path,
@@ -511,7 +299,7 @@ void SelectiveInput::preloadPathLockedFree(const std::string &path,
   int fd = fdOverride;
   bool shouldClose = false;
   if (fd < 0) {
-    fd = ::open(path.c_str(), O_RDONLY);
+    fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
     if (fd < 0) {
       return;
     }
@@ -519,24 +307,33 @@ void SelectiveInput::preloadPathLockedFree(const std::string &path,
   }
 
   struct stat st {};
-  if (::fstat(fd, &st) != 0) {
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
     if (shouldClose) {
       ::close(fd);
     }
     return;
   }
 
-  if (st.st_size < 0 || static_cast<size_t>(st.st_size) > kMaxPreloadBytes) {
+  off_t baseOffset = 0;
+  if (fdOverride >= 0) {
+    const off_t cur = ::lseek(fd, 0, SEEK_CUR);
+    if (cur > 0) {
+      baseOffset = cur;
+    }
+  }
+
+  if (st.st_size < baseOffset ||
+      static_cast<size_t>(st.st_size - baseOffset) > kMaxPreloadBytes) {
     if (shouldClose) {
       ::close(fd);
     }
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-    preloadedAttempted_ = true;
+    preloadedAttempted_.store(true, std::memory_order_release);
     resolveStaticOrPreloaded({}, true, true, false);
     return;
   }
 
-  const size_t targetSize = static_cast<size_t>(st.st_size);
+  const size_t targetSize = static_cast<size_t>(st.st_size - baseOffset);
   std::vector<uint8_t> data(targetSize);
   size_t totalRead = 0;
   bool ioErr = false;
@@ -545,7 +342,7 @@ void SelectiveInput::preloadPathLockedFree(const std::string &path,
     const ssize_t n =
         (fdOverride >= 0)
             ? ::pread(fd, data.data() + totalRead, targetSize - totalRead,
-                      static_cast<off_t>(totalRead))
+                      baseOffset + static_cast<off_t>(totalRead))
             : ::read(fd, data.data() + totalRead, targetSize - totalRead);
     if (n < 0) {
       if (errno == EINTR) {
@@ -566,32 +363,62 @@ void SelectiveInput::preloadPathLockedFree(const std::string &path,
 
   data.resize(totalRead);
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  preloadedAttempted_ = true;
+  preloadedAttempted_.store(true, std::memory_order_release);
   resolveStaticOrPreloaded(std::move(data), true, false, ioErr);
+}
+
+void SelectiveInput::resetDst1StreamParser() {
+  streamStage_ = Dst1StreamStage::Header;
+  streamHasExpectedTotal_ = false;
+  streamExpectedTotal_ = 0;
+  streamResponseSpans_.clear();
+  streamRespIdx_ = 0;
+  streamRespPos_ = 0;
+  streamRemainingQuestions_ = 0;
+  streamRemainingRRs_ = 0;
+  dst1Intervals_.clear();
+  dst1Resolved_ = false;
+  dst1Failed_ = false;
+  parseError_.clear();
+}
+
+void SelectiveInput::failDst1Stream(const std::string &errorCode) {
+  streamStage_ = Dst1StreamStage::Failed;
+  dst1Failed_ = true;
+  dst1Resolved_ = false;
+  dst1Intervals_.clear();
+  resolvedIntervals_.clear();
+  // This runtime has a single configured symbolic input; its derived shadow
+  // becomes invalid with it, including copies outside the original read buffer.
+  for (const auto &page : g_shadow_pages) {
+    std::fill_n(page.second, kPageSize, nullptr);
+  }
+  g_has_symbolic_shadow.store(false, std::memory_order_release);
+  markedSymbolicIntervals_.clear();
+  constraintCount_ = 0;
+  _sym_publish_pending_candidates();
+  parseError_ = errorCode.empty() ? "invalid_dst1_input" : errorCode;
+  dirty_ = true;
+  warnOnce("invalid/truncated DST1 input (" + parseError_ +
+           "); failing closed to concrete");
 }
 
 void SelectiveInput::resolveStaticOrPreloaded(std::vector<uint8_t> bytes,
                                               bool preloaded, bool tooLarge,
                                               bool readError) {
-  preloaded_ = preloaded;
+  preloaded_.store(preloaded, std::memory_order_release);
   preloadedSize_ = bytes.size();
   dirty_ = true;
 
   if (tooLarge) {
     if (g_config.selectiveMode != SelectiveMode::All) {
-      dst1Failed_ = true;
-      parseError_ = "input_exceeds_16mib_preload_limit";
-      warnOnce("input exceeds 16 MiB limit for DST1 selective mode; "
-               "failing closed to concrete");
+      failDst1Stream("input_exceeds_16mib_preload_limit");
     }
     return;
   }
   if (readError) {
     if (g_config.selectiveMode != SelectiveMode::All) {
-      dst1Failed_ = true;
-      parseError_ = "preload_read_error";
-      warnOnce("failed reading input for DST1 selective mode; failing closed to "
-               "concrete");
+      failDst1Stream("preload_read_error");
     }
     return;
   }
@@ -603,68 +430,359 @@ void SelectiveInput::resolveStaticOrPreloaded(std::vector<uint8_t> bytes,
     return;
   }
 
-  const Dst1ParseResult res =
-      parseDst1Intervals(buffer_.data(), buffer_.size(), g_config.selectiveMode,
-                         g_config.selectiveResponseIndices, true);
-  if (res.status == Dst1ParseStatus::Ok) {
-    dst1Resolved_ = true;
-    dst1Failed_ = false;
-    parseError_.clear();
-    dst1Intervals_.clear();
-    for (const auto &iv : res.intervals) {
-      addMergedInterval(dst1Intervals_, iv.start, iv.end);
-    }
-    if (g_config.selectiveDebug) {
-      std::cerr << "[selective-debug] DST1 preloaded mode="
-                << selectiveModeName(g_config.selectiveMode)
-                << " size=" << buffer_.size()
-                << " dst1_intervals=" << dst1Intervals_.size() << std::endl;
-    }
-  } else {
-    dst1Failed_ = true;
-    dst1Resolved_ = false;
-    dst1Intervals_.clear();
-    parseError_ = res.error.empty() ? "invalid_dst1_input" : res.error;
-    warnOnce("invalid/truncated DST1 input (" + parseError_ +
-             "); failing closed to concrete");
-  }
+  resetDst1StreamParser();
+  streamEofKnown_ = true;
+  advanceStreamingDst1(true);
 }
 
-void SelectiveInput::tryResolveBufferedDst1() {
-  if (dst1Resolved_ || dst1Failed_ ||
-      g_config.selectiveMode == SelectiveMode::All) {
+void SelectiveInput::advanceStreamingDst1(bool eofKnown) {
+  if (g_config.selectiveMode == SelectiveMode::All ||
+      streamStage_ == Dst1StreamStage::Failed) {
     return;
   }
 
-  const Dst1ParseResult res =
-      parseDst1Intervals(buffer_.data(), contiguousBufferLen_,
-                         g_config.selectiveMode,
-                         g_config.selectiveResponseIndices, false);
-  if (res.status == Dst1ParseStatus::NeedMoreData) {
+  const uint8_t *buf = buffer_.data();
+  const size_t len = contiguousBufferLen_;
+
+  if (streamHasExpectedTotal_ && len > streamExpectedTotal_) {
+    failDst1Stream("dst1_length_mismatch");
+    return;
+  }
+  if (streamStage_ == Dst1StreamStage::Complete) {
     return;
   }
 
-  dirty_ = true;
-  if (res.status == Dst1ParseStatus::Ok) {
-    dst1Resolved_ = true;
-    dst1Intervals_.clear();
-    for (const auto &iv : res.intervals) {
-      addMergedInterval(dst1Intervals_, iv.start, iv.end);
+  static constexpr char kMagic[4] = {'D', 'S', 'T', '1'};
+
+  while (streamStage_ != Dst1StreamStage::Complete &&
+         streamStage_ != Dst1StreamStage::Failed) {
+    switch (streamStage_) {
+    case Dst1StreamStage::Header: {
+      const size_t magicCheck = std::min<size_t>(len, 4U);
+      if (magicCheck > 0U && std::memcmp(buf, kMagic, magicCheck) != 0) {
+        failDst1Stream("invalid_dst1_magic");
+        return;
+      }
+      if (len < 4U) {
+        if (eofKnown) {
+          failDst1Stream("input_shorter_than_dst1_magic");
+        }
+        return;
+      }
+
+      if (len >= 5U) {
+        const size_t respCount = static_cast<size_t>(buf[4]);
+        if (respCount == 0U || respCount > kMaxDst1Responses) {
+          failDst1Stream("invalid_dst1_response_count");
+          return;
+        }
+      }
+      if (len >= 6U && buf[5] != 0U) {
+        failDst1Stream("invalid_dst1_reserved_byte");
+        return;
+      }
+      if (len >= 8U && readU16LE(buf + 6) == 0U) {
+        failDst1Stream("empty_dst1_client_query");
+        return;
+      }
+      if (len < 10U) {
+        if (eofKnown) {
+          failDst1Stream("truncated_dst1_header");
+        }
+        return;
+      }
+
+      const size_t respCount = static_cast<size_t>(buf[4]);
+      const size_t headerLen = 10U + 2U * respCount;
+      if (len < headerLen) {
+        if (eofKnown) {
+          failDst1Stream("truncated_dst1_length_table");
+        }
+        return;
+      }
+
+      const size_t clientQueryLen = static_cast<size_t>(readU16LE(buf + 6));
+      const size_t postCheckQueryLen = static_cast<size_t>(readU16LE(buf + 8));
+      if (clientQueryLen == 0U) {
+        failDst1Stream("empty_dst1_client_query");
+        return;
+      }
+
+      size_t expectedTotal = headerLen;
+      if (expectedTotal > kMaxPreloadBytes ||
+          clientQueryLen > kMaxPreloadBytes - expectedTotal) {
+        failDst1Stream("dst1_length_overflow");
+        return;
+      }
+      expectedTotal += clientQueryLen;
+
+      streamResponseSpans_.clear();
+      streamResponseSpans_.reserve(respCount);
+      for (size_t i = 0; i < respCount; ++i) {
+        const size_t rlen = static_cast<size_t>(readU16LE(buf + 10U + 2U * i));
+        if (rlen == 0U) {
+          failDst1Stream("empty_dst1_response");
+          return;
+        }
+        if (rlen < 12U) {
+          failDst1Stream("response_shorter_than_dns_header");
+          return;
+        }
+        if (rlen > kMaxPreloadBytes - expectedTotal) {
+          failDst1Stream("dst1_response_length_overflow");
+          return;
+        }
+        streamResponseSpans_.push_back(
+            ByteRange{expectedTotal, expectedTotal + rlen});
+        expectedTotal += rlen;
+      }
+
+      if (postCheckQueryLen > kMaxPreloadBytes - expectedTotal) {
+        failDst1Stream("dst1_post_check_length_overflow");
+        return;
+      }
+      expectedTotal += postCheckQueryLen;
+
+      streamHasExpectedTotal_ = true;
+      streamExpectedTotal_ = expectedTotal;
+      if (len > streamExpectedTotal_) {
+        failDst1Stream("dst1_length_mismatch");
+        return;
+      }
+      if (eofKnown && len < streamExpectedTotal_) {
+        failDst1Stream("truncated_dst1_payload");
+        return;
+      }
+
+      streamRespIdx_ = 0U;
+      streamStage_ = Dst1StreamStage::RespDnsHeader;
+      break;
     }
-    computeFinalIntervals();
-    if (g_config.selectiveDebug) {
-      std::cerr << "[selective-debug] DST1 stream resolved mode="
-                << selectiveModeName(g_config.selectiveMode)
-                << " size=" << contiguousBufferLen_
-                << " dst1_intervals=" << dst1Intervals_.size() << std::endl;
+
+    case Dst1StreamStage::RespDnsHeader: {
+      if (streamRespIdx_ >= streamResponseSpans_.size()) {
+        streamStage_ = Dst1StreamStage::PostPayload;
+        break;
+      }
+
+      const size_t respStart = streamResponseSpans_[streamRespIdx_].start;
+      const size_t respEnd = streamResponseSpans_[streamRespIdx_].end;
+      const size_t respLen = respEnd - respStart;
+      const bool selected =
+          indexSelected(g_config.selectiveResponseIndices, streamRespIdx_);
+
+      if (g_config.selectiveMode == SelectiveMode::Dst1ResponseFull) {
+        if (selected) {
+          addMergedInterval(dst1Intervals_, respStart, respEnd);
+          computeFinalIntervals();
+          dirty_ = true;
+        }
+        ++streamRespIdx_;
+        break;
+      }
+
+      if (len < respStart + 12U) {
+        if (eofKnown) {
+          failDst1Stream("truncated_dst1_payload");
+        }
+        return;
+      }
+
+      const uint8_t *resp = buf + respStart;
+      const uint16_t qdcount = readU16BE(resp + 4);
+      const uint16_t ancount = readU16BE(resp + 6);
+      const uint16_t nscount = readU16BE(resp + 8);
+      const uint16_t arcount = readU16BE(resp + 10);
+
+      streamRespPos_ = 12U;
+      streamRemainingQuestions_ = static_cast<size_t>(qdcount);
+      streamRemainingRRs_ = static_cast<size_t>(ancount) +
+                            static_cast<size_t>(nscount) +
+                            static_cast<size_t>(arcount);
+      if (g_config.selectiveMode == SelectiveMode::Dst1ResponseRdata &&
+          streamRemainingRRs_ > respLen) {
+        failDst1Stream("excessive_dns_rr_count");
+        return;
+      }
+      streamStage_ = Dst1StreamStage::RespQuestions;
+      break;
     }
-  } else {
-    dst1Failed_ = true;
-    dst1Intervals_.clear();
-    parseError_ = res.error.empty() ? "invalid_dst1_input" : res.error;
-    computeFinalIntervals();
-    warnOnce("invalid DST1 input (" + parseError_ +
-             "); failing closed to concrete");
+
+    case Dst1StreamStage::RespQuestions: {
+      const size_t respStart = streamResponseSpans_[streamRespIdx_].start;
+      const size_t respEnd = streamResponseSpans_[streamRespIdx_].end;
+      const size_t respLen = respEnd - respStart;
+      const size_t availLen =
+          (len > respStart) ? (std::min(len, respEnd) - respStart) : 0U;
+
+      if (streamRemainingQuestions_ == 0U) {
+        if (g_config.selectiveMode == SelectiveMode::Dst1ResponseSections) {
+          const bool selected =
+              indexSelected(g_config.selectiveResponseIndices, streamRespIdx_);
+          if (selected && streamRespPos_ < respLen) {
+            addMergedInterval(dst1Intervals_, respStart + streamRespPos_,
+                              respEnd);
+            computeFinalIntervals();
+            dirty_ = true;
+          }
+          ++streamRespIdx_;
+          streamStage_ = Dst1StreamStage::RespDnsHeader;
+        } else {
+          streamStage_ = Dst1StreamStage::RespRrName;
+        }
+        break;
+      }
+
+      const uint8_t *resp = buf + respStart;
+      size_t qpos = streamRespPos_;
+      const NameSkipStatus ns =
+          trySkipDnsNamePrefix(resp, availLen, respLen, &qpos);
+      if (ns == NameSkipStatus::Invalid) {
+        failDst1Stream("malformed_dns_question");
+        return;
+      }
+      if (ns == NameSkipStatus::NeedMore) {
+        if (eofKnown) {
+          failDst1Stream("truncated_dst1_payload");
+        }
+        return;
+      }
+      if (qpos + 4U > respLen) {
+        failDst1Stream("malformed_dns_question");
+        return;
+      }
+      if (qpos + 4U > availLen) {
+        if (eofKnown) {
+          failDst1Stream("truncated_dst1_payload");
+        }
+        return;
+      }
+      streamRespPos_ = qpos + 4U;
+      --streamRemainingQuestions_;
+      break;
+    }
+
+    case Dst1StreamStage::RespRrName: {
+      if (streamRemainingRRs_ == 0U) {
+        streamStage_ = Dst1StreamStage::RespFinish;
+        break;
+      }
+
+      const size_t respStart = streamResponseSpans_[streamRespIdx_].start;
+      const size_t respEnd = streamResponseSpans_[streamRespIdx_].end;
+      const size_t respLen = respEnd - respStart;
+      const size_t availLen =
+          (len > respStart) ? (std::min(len, respEnd) - respStart) : 0U;
+      const uint8_t *resp = buf + respStart;
+
+      size_t rpos = streamRespPos_;
+      const NameSkipStatus ns =
+          trySkipDnsNamePrefix(resp, availLen, respLen, &rpos);
+      if (ns == NameSkipStatus::Invalid) {
+        failDst1Stream("malformed_dns_rr_header");
+        return;
+      }
+      if (ns == NameSkipStatus::NeedMore) {
+        if (eofKnown) {
+          failDst1Stream("truncated_dst1_payload");
+        }
+        return;
+      }
+      streamRespPos_ = rpos;
+      streamStage_ = Dst1StreamStage::RespRrHeader;
+      break;
+    }
+
+    case Dst1StreamStage::RespRrHeader: {
+      const size_t respStart = streamResponseSpans_[streamRespIdx_].start;
+      const size_t respEnd = streamResponseSpans_[streamRespIdx_].end;
+      const size_t respLen = respEnd - respStart;
+      const size_t availLen =
+          (len > respStart) ? (std::min(len, respEnd) - respStart) : 0U;
+
+      if (streamRespPos_ + 10U > respLen) {
+        failDst1Stream("malformed_dns_rr_header");
+        return;
+      }
+      if (streamRespPos_ + 10U > availLen) {
+        if (eofKnown) {
+          failDst1Stream("truncated_dst1_payload");
+        }
+        return;
+      }
+
+      const uint8_t *resp = buf + respStart;
+      const size_t rdlength =
+          static_cast<size_t>(readU16BE(resp + streamRespPos_ + 8U));
+      const size_t rdataStart = streamRespPos_ + 10U;
+      if (rdlength > respLen - rdataStart) {
+        failDst1Stream("truncated_dns_rdata");
+        return;
+      }
+      if (streamRemainingRRs_ == 1U && rdataStart + rdlength != respLen) {
+        failDst1Stream("trailing_bytes_after_dns_rrs");
+        return;
+      }
+
+      const bool selected =
+          indexSelected(g_config.selectiveResponseIndices, streamRespIdx_);
+      if (selected && rdlength > 0U) {
+        addMergedInterval(dst1Intervals_, respStart + rdataStart,
+                          respStart + rdataStart + rdlength);
+        computeFinalIntervals();
+        dirty_ = true;
+      }
+      streamRespPos_ = rdataStart + rdlength;
+      --streamRemainingRRs_;
+      streamStage_ = Dst1StreamStage::RespRrName;
+      break;
+    }
+
+    case Dst1StreamStage::RespFinish: {
+      const size_t respStart = streamResponseSpans_[streamRespIdx_].start;
+      const size_t respEnd = streamResponseSpans_[streamRespIdx_].end;
+      const size_t respLen = respEnd - respStart;
+      if (streamRespPos_ != respLen) {
+        failDst1Stream("trailing_bytes_after_dns_rrs");
+        return;
+      }
+      ++streamRespIdx_;
+      streamStage_ = Dst1StreamStage::RespDnsHeader;
+      break;
+    }
+
+    case Dst1StreamStage::PostPayload: {
+      if (len < streamExpectedTotal_) {
+        if (eofKnown) {
+          failDst1Stream("truncated_dst1_payload");
+        }
+        return;
+      }
+      if (len > streamExpectedTotal_) {
+        failDst1Stream("dst1_length_mismatch");
+        return;
+      }
+
+      dst1Resolved_ = true;
+      dst1Failed_ = false;
+      parseError_.clear();
+      streamStage_ = Dst1StreamStage::Complete;
+      computeFinalIntervals();
+      dirty_ = true;
+      if (g_config.selectiveDebug) {
+        std::cerr << "[selective-debug] DST1 resolved mode="
+                  << selectiveModeName(g_config.selectiveMode)
+                  << " size=" << len
+                  << " dst1_intervals=" << dst1Intervals_.size() << std::endl;
+      }
+      break;
+    }
+
+    case Dst1StreamStage::Complete:
+    case Dst1StreamStage::Failed:
+    default:
+      return;
+    }
   }
 }
 
@@ -678,7 +796,7 @@ void SelectiveInput::computeFinalIntervals() {
     return;
   }
 
-  if (!dst1Resolved_) {
+  if (dst1Failed_ || dst1Intervals_.empty()) {
     resolvedIntervals_.clear();
     return;
   }
@@ -704,8 +822,9 @@ void SelectiveInput::ingestBytes(size_t offset, const void *data,
   addMergedInterval(ingestedIntervals_, offset, end);
   dirty_ = true;
 
-  if (g_config.selectiveMode != SelectiveMode::All && !preloaded_ &&
-      !dst1Resolved_ && !dst1Failed_) {
+  if (g_config.selectiveMode != SelectiveMode::All &&
+      !preloaded_.load(std::memory_order_acquire) &&
+      streamStage_ != Dst1StreamStage::Failed) {
     if (end <= kMaxPreloadBytes) {
       const uint8_t *bytes = static_cast<const uint8_t *>(data);
       if (offset <= contiguousBufferLen_) {
@@ -716,14 +835,10 @@ void SelectiveInput::ingestBytes(size_t offset, const void *data,
         if (end > contiguousBufferLen_) {
           contiguousBufferLen_ = end;
         }
-        tryResolveBufferedDst1();
+        advanceStreamingDst1(streamEofKnown_);
       }
     } else {
-      dst1Failed_ = true;
-      parseError_ = "input_exceeds_16mib_stream_limit";
-      computeFinalIntervals();
-      warnOnce("stream input exceeds 16 MiB limit for DST1 selective mode; "
-               "failing closed to concrete");
+      failDst1Stream("input_exceeds_16mib_stream_limit");
     }
   }
 }
@@ -740,7 +855,7 @@ bool SelectiveInput::isOffsetSymbolic(size_t offset) const {
     return containsOffset(resolvedIntervals_, offset);
   }
 
-  if (!dst1Resolved_) {
+  if (dst1Failed_) {
     return false;
   }
   return containsOffset(resolvedIntervals_, offset);
@@ -781,7 +896,9 @@ void SelectiveInput::flushStatsIfEnabled(bool force) {
   const std::string &path = g_config.selectiveStatsFile;
   const size_t ingestedBytes = sumIntervalLengths(ingestedIntervals_);
   const size_t totalBytes =
-      preloaded_ ? std::max(ingestedBytes, preloadedSize_) : ingestedBytes;
+      preloaded_.load(std::memory_order_acquire)
+          ? std::max(ingestedBytes, preloadedSize_)
+          : ingestedBytes;
   const size_t symbolicBytes = sumIntervalLengths(markedSymbolicIntervals_);
 
   bool parseOk = true;
@@ -827,22 +944,27 @@ void SelectiveInput::flushStatsIfEnabled(bool force) {
   const std::string tmpPath =
       path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
 
+  const int savedErrno = errno;
   const int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {
+    errno = savedErrno;
     return;
   }
   const bool wrote = writeAllPosix(fd, payload.data(), payload.size());
   const int closeRc = ::close(fd);
   if (!wrote || closeRc != 0) {
     ::unlink(tmpPath.c_str());
+    errno = savedErrno;
     return;
   }
   if (::rename(tmpPath.c_str(), path.c_str()) != 0) {
     ::unlink(tmpPath.c_str());
+    errno = savedErrno;
     return;
   }
 
   dirty_ = false;
+  errno = savedErrno;
 }
 
 void SelectiveInput::warnOnce(const std::string &message) {

@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,12 +43,14 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "Config.h"
+#include "LibcWrappers.h"
 #include "SelectiveInput.h"
 #include "Shadow.h"
 #include <Runtime.h>
@@ -153,6 +156,7 @@ SymExpr symbolizeSingleInputByteLocked(uint8_t concreteByte) {
   SelectiveInput &selective = selectiveInput();
   selective.ingestByte(offset, concreteByte);
   _sym_record_input_byte(offset, concreteByte);
+  _sym_publish_pending_candidates();
 
   SymExpr ret = nullptr;
   if (selective.isOffsetSymbolic(offset)) {
@@ -165,7 +169,65 @@ SymExpr symbolizeSingleInputByteLocked(uint8_t concreteByte) {
   return ret;
 }
 
+bool checkRawStdinPipeAtEofNonBlocking(int fildes) {
+  if (fildes != STDIN_FILENO ||
+      (g_config.selectiveMode == SelectiveMode::All &&
+       !g_config.hasSymbolicRanges) ||
+      !std::holds_alternative<StdinInput>(g_config.input) ||
+      selectiveInput().isPreloaded()) {
+    return false;
+  }
+  const int savedErrno = errno;
+  struct pollfd pfd {};
+  pfd.fd = fildes;
+  pfd.events = POLLIN;
+  const bool atEof = (::poll(&pfd, 1, 0) > 0 &&
+                      (pfd.revents & (POLLHUP | POLLERR)) != 0 &&
+                      (pfd.revents & POLLIN) == 0);
+  errno = savedErrno;
+  return atEof;
+}
+
 } // namespace
+
+void finishClosedStdinInput() {
+  if (!std::holds_alternative<StdinInput>(g_config.input) ||
+      (g_config.selectiveMode == SelectiveMode::All &&
+       !g_config.hasSymbolicRanges) || selectiveInput().isPreloaded()) {
+    return;
+  }
+  const int savedErrno = errno;
+  struct stat st {};
+  struct pollfd pfd {STDIN_FILENO, POLLIN, 0};
+  if (::fstat(STDIN_FILENO, &st) != 0 || !S_ISFIFO(st.st_mode) ||
+      ::poll(&pfd, 1, 0) <= 0 || (pfd.revents & POLLHUP) == 0) {
+    errno = savedErrno;
+    return;
+  }
+
+  FileStreamLock fileLock(stdin);
+  std::lock_guard<std::recursive_mutex> ioLock(inputIoMutex());
+  clearerr(stdin);
+  uint8_t bytes[4096];
+  while (true) {
+    const size_t count = fread(bytes, 1, sizeof(bytes), stdin);
+    std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+    selectiveInput().ingestBytes(inputOffset, bytes, count);
+    for (size_t i = 0; i < count; ++i) {
+      _sym_record_input_byte(inputOffset + i, bytes[i]);
+    }
+    inputOffset += count;
+    if (feof(stdin)) {
+      selectiveInput().notifyStreamEof();
+      break;
+    }
+    if (ferror(stdin)) {
+      std::cerr << "SymCC: failed to finish stdin; pending candidates withheld\n";
+      break;
+    }
+  }
+  errno = savedErrno;
+}
 
 void initLibcWrappers() {
   std::lock_guard<std::recursive_mutex> ioLock(inputIoMutex());
@@ -259,11 +321,24 @@ ssize_t SYM(read)(int fildes, void *buf, size_t nbyte) {
     auto result = read(fildes, buf, nbyte);
     _sym_set_return_expression(nullptr);
 
-    if (result <= 0)
+    if (result < 0)
       return result;
+    if (result == 0) {
+      if (nbyte > 0) {
+        std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+        if (isSymbolicInputFd(fildes)) {
+          selectiveInput().notifyStreamEof();
+        }
+      }
+      return result;
+    }
 
+    const bool streamAtEof = checkRawStdinPipeAtEofNonBlocking(fildes);
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
     if (isSymbolicInputFd(fildes)) {
+      if (streamAtEof) {
+        selectiveInput().markStreamEofHint();
+      }
       // Reading symbolic input.
       _sym_make_symbolic(buf, result, inputOffset);
       inputOffset += result;
@@ -374,13 +449,24 @@ size_t SYM(fread)(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     const int fd = fileno(stream);
     std::lock_guard<std::recursive_mutex> ioLock(inputIoMutex());
     auto result = fread(ptr, size, nmemb, stream);
+    const bool hitEof = (feof(stream) != 0);
     _sym_set_return_expression(nullptr);
 
-    if (result == 0 || size == 0)
+    if (result == 0 || size == 0) {
+      if (size > 0 && nmemb > 0 && hitEof) {
+        std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+        if (isSymbolicInputFd(fd)) {
+          selectiveInput().notifyStreamEof();
+        }
+      }
       return result;
+    }
 
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
     if (isSymbolicInputFd(fd)) {
+      if (hitEof) {
+        selectiveInput().markStreamEofHint();
+      }
       // Reading symbolic input.
       _sym_make_symbolic(ptr, result * size, inputOffset);
       inputOffset += result * size;
@@ -410,14 +496,25 @@ char *SYM(fgets)(char *str, int n, FILE *stream) {
     const int fd = fileno(stream);
     std::lock_guard<std::recursive_mutex> ioLock(inputIoMutex());
     auto result = fgets(str, n, stream);
+    const bool hitEof = (feof(stream) != 0);
     _sym_set_return_expression(strExpr);
 
-    if (result == nullptr)
+    if (result == nullptr) {
+      if (n > 1 && hitEof) {
+        std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+        if (isSymbolicInputFd(fd)) {
+          selectiveInput().notifyStreamEof();
+        }
+      }
       return result;
+    }
 
     const auto length = sizeof(char) * strlen(str);
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
     if (isSymbolicInputFd(fd)) {
+      if (hitEof) {
+        selectiveInput().markStreamEofHint();
+      }
       // Reading symbolic input.
       _sym_make_symbolic(str, length, inputOffset);
       inputOffset += length;
@@ -548,6 +645,12 @@ int SYM(getc)(FILE *stream) {
     std::lock_guard<std::recursive_mutex> ioLock(inputIoMutex());
     auto result = getc(stream);
     if (result == EOF) {
+      if (feof(stream) != 0) {
+        std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+        if (isSymbolicInputFd(fd)) {
+          selectiveInput().notifyStreamEof();
+        }
+      }
       _sym_set_return_expression(nullptr);
       return result;
     }
@@ -573,6 +676,12 @@ int SYM(fgetc)(FILE *stream) {
     std::lock_guard<std::recursive_mutex> ioLock(inputIoMutex());
     auto result = fgetc(stream);
     if (result == EOF) {
+      if (feof(stream) != 0) {
+        std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+        if (isSymbolicInputFd(fd)) {
+          selectiveInput().notifyStreamEof();
+        }
+      }
       _sym_set_return_expression(nullptr);
       return result;
     }

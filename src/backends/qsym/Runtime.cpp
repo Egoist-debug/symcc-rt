@@ -135,13 +135,41 @@ public:
   }
 
   void pushInputByte(size_t offset, uint8_t value) {
-    if (inputs_.size() <= offset)
+    if (inputs_.size() <= offset) {
       inputs_.resize(offset + 1);
-
+    }
     inputs_[offset] = value;
   }
 
-  uint64_t solvingTimeUs() const { return solving_time_; }
+  void pushPathConstraint(qsym::ExprRef constraint, bool taken,
+                          uintptr_t siteId) {
+    if (selectiveInput().inputRejected()) {
+      return;
+    }
+    if (!selectiveInput().candidatesReady()) {
+      pendingConstraints_.push_back({std::move(constraint), taken, siteId});
+      return;
+    }
+    addJcc(std::move(constraint), taken, siteId);
+    selectiveInput().recordConstraint(solving_time_);
+  }
+
+  void publishPendingCandidates() {
+    if (selectiveInput().inputRejected()) {
+      pendingConstraints_.clear();
+      return;
+    }
+    if (!selectiveInput().candidatesReady()) {
+      return;
+    }
+    // Keep expressions alive independently of shadow GC until all input bytes
+    // are available. Both output files and callbacks then use the same solver.
+    auto pending = std::move(pendingConstraints_);
+    pendingConstraints_.clear();
+    for (const auto &entry : pending) {
+      pushPathConstraint(entry.constraint, entry.taken, entry.siteId);
+    }
+  }
 
   void saveValues(const std::string &suffix) override {
     if (auto handler = g_test_case_handler) {
@@ -158,6 +186,15 @@ public:
     }
     selectiveInput().recordTestcaseGenerated(solving_time_);
   }
+
+private:
+  struct PendingConstraint {
+    qsym::ExprRef constraint;
+    bool taken;
+    uintptr_t siteId;
+  };
+
+  std::vector<PendingConstraint> pendingConstraints_;
 };
 
 EnhancedQsymSolver *g_enhanced_solver;
@@ -352,15 +389,21 @@ void _sym_push_path_constraint(SymExpr constraint, int taken,
     return;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  g_solver->addJcc(allocatedExpressions.at(constraint), taken != 0, site_id);
-  selectiveInput().recordConstraint(
-      g_enhanced_solver != nullptr ? g_enhanced_solver->solvingTimeUs() : 0);
+  g_enhanced_solver->pushPathConstraint(allocatedExpressions.at(constraint),
+                                      taken != 0, site_id);
 }
 
 void _sym_record_input_byte(size_t offset, uint8_t value) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   if (g_enhanced_solver != nullptr) {
     g_enhanced_solver->pushInputByte(offset, value);
+  }
+}
+
+void _sym_publish_pending_candidates(void) {
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  if (g_enhanced_solver != nullptr) {
+    g_enhanced_solver->publishPendingCandidates();
   }
 }
 
