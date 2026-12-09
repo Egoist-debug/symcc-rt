@@ -118,13 +118,22 @@ std::vector<ByteRange> parseSymbolicRanges(const std::string &raw) {
         failConfig("Multiple ':' in SYMCC_SYMBOLIC_RANGES token '" + tok + "'");
       const size_t start =
           parseStrictSizeT(tok.substr(0, colonPos), "SYMCC_SYMBOLIC_RANGES");
-      const size_t end =
-          parseStrictSizeT(tok.substr(colonPos + 1), "SYMCC_SYMBOLIC_RANGES");
-      if (start >= end) {
-        failConfig("Invalid half-open interval '" + tok +
-                   "' in SYMCC_SYMBOLIC_RANGES (require start < end)");
+      const std::string endStr = tok.substr(colonPos + 1);
+      if (endStr.empty()) {
+        if (start == std::numeric_limits<size_t>::max()) {
+          failConfig("Start offset overflow in open-ended interval '" + tok +
+                     "' in SYMCC_SYMBOLIC_RANGES");
+        }
+        ranges.push_back(
+            ByteRange{start, std::numeric_limits<size_t>::max()});
+      } else {
+        const size_t end = parseStrictSizeT(endStr, "SYMCC_SYMBOLIC_RANGES");
+        if (start >= end) {
+          failConfig("Invalid half-open interval '" + tok +
+                     "' in SYMCC_SYMBOLIC_RANGES (require start < end)");
+        }
+        ranges.push_back(ByteRange{start, end});
       }
-      ranges.push_back(ByteRange{start, end});
     } else if (dashPos != std::string::npos) {
       if (tok.find('-', dashPos + 1) != std::string::npos)
         failConfig("Multiple '-' in SYMCC_SYMBOLIC_RANGES token '" + tok + "'");

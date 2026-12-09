@@ -910,10 +910,26 @@ void SelectiveInput::flushStatsIfEnabled(bool force) {
     }
   }
 
-  const std::vector<ByteRange> *reportIntervals = &resolvedIntervals_;
+  const size_t maxIngestedEnd =
+      ingestedIntervals_.empty() ? 0U : ingestedIntervals_.back().end;
+  const size_t openTailLimit = std::max(totalBytes, maxIngestedEnd);
+
+  const std::vector<ByteRange> *rawReportIntervals = &resolvedIntervals_;
   if (g_config.selectiveMode == SelectiveMode::All &&
       !g_config.hasSymbolicRanges) {
-    reportIntervals = &ingestedIntervals_;
+    rawReportIntervals = &ingestedIntervals_;
+  }
+
+  std::vector<ByteRange> reportIntervals;
+  reportIntervals.reserve(rawReportIntervals->size());
+  for (const auto &iv : *rawReportIntervals) {
+    size_t end = iv.end;
+    if (end == std::numeric_limits<size_t>::max()) {
+      end = openTailLimit;
+    }
+    if (iv.start < end) {
+      reportIntervals.push_back(ByteRange{iv.start, end});
+    }
   }
 
   std::ostringstream oss;
@@ -931,12 +947,12 @@ void SelectiveInput::flushStatsIfEnabled(bool force) {
       << "  \"solver_time_us\": " << solverTimeUs_ << ",\n"
       << "  \"resolved_intervals\": [";
 
-  for (size_t i = 0; i < reportIntervals->size(); ++i) {
+  for (size_t i = 0; i < reportIntervals.size(); ++i) {
     if (i > 0) {
       oss << ", ";
     }
-    oss << "[" << (*reportIntervals)[i].start << ", "
-        << (*reportIntervals)[i].end << "]";
+    oss << "[" << reportIntervals[i].start << ", " << reportIntervals[i].end
+        << "]";
   }
   oss << "]\n}\n";
 
@@ -1010,7 +1026,11 @@ size_t SelectiveInput::sumIntervalLengths(
   size_t total = 0;
   for (const auto &iv : intervals) {
     if (iv.end > iv.start) {
-      total += (iv.end - iv.start);
+      const size_t len = iv.end - iv.start;
+      if (len > std::numeric_limits<size_t>::max() - total) {
+        return std::numeric_limits<size_t>::max();
+      }
+      total += len;
     }
   }
   return total;
