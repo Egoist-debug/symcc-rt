@@ -128,6 +128,9 @@ SymExpr _sym_build_or(SymExpr a, SymExpr b);
 SymExpr _sym_build_bool_xor(SymExpr a, SymExpr b);
 SymExpr _sym_build_xor(SymExpr a, SymExpr b);
 SymExpr _sym_build_ite(SymExpr cond, SymExpr a, SymExpr b);
+SymExpr _sym_build_three_way_compare(SymExpr left, uint8_t operand_bits,
+                                     SymExpr right, uint8_t result_bits,
+                                     int is_signed);
 
 SymExpr _sym_build_float_ordered_greater_than(SymExpr a, SymExpr b);
 SymExpr _sym_build_float_ordered_greater_equal(SymExpr a, SymExpr b);

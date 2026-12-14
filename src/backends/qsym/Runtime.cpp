@@ -38,6 +38,8 @@
 #include <unordered_set>
 #include <variant>
 
+#include <llvm/ADT/APInt.h>
+
 #if HAVE_FILESYSTEM
 #include <filesystem>
 #else
@@ -354,6 +356,41 @@ SymExpr _sym_build_ite(SymExpr cond, SymExpr a, SymExpr b) {
   return registerExpression(g_expr_builder->createIte(
       allocatedExpressions.at(cond), allocatedExpressions.at(a),
       allocatedExpressions.at(b)));
+}
+
+SymExpr _sym_build_three_way_compare(SymExpr left, uint8_t operand_bits,
+                                     SymExpr right, uint8_t result_bits,
+                                     int is_signed) {
+  if (left == nullptr || right == nullptr || operand_bits == 0 ||
+      operand_bits > 64 || result_bits < 2 || result_bits > 64) {
+    return nullptr;
+  }
+
+  std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
+  auto left_expr = allocatedExpressions.at(left);
+  auto right_expr = allocatedExpressions.at(right);
+
+  if (left_expr->isBool()) {
+    left_expr = g_expr_builder->boolToBit(left_expr, 1);
+  }
+  if (right_expr->isBool()) {
+    right_expr = g_expr_builder->boolToBit(right_expr, 1);
+  }
+  if (left_expr->bits() != operand_bits ||
+      right_expr->bits() != operand_bits) {
+    return nullptr;
+  }
+
+  auto less = is_signed ? g_expr_builder->createSlt(left_expr, right_expr)
+                        : g_expr_builder->createUlt(left_expr, right_expr);
+  auto equal = g_expr_builder->createEqual(left_expr, right_expr);
+  auto minus_one = g_expr_builder->createConstant(
+      llvm::APInt(result_bits, -1, true), result_bits);
+  auto zero = g_expr_builder->createConstant(0, result_bits);
+  auto one = g_expr_builder->createConstant(1, result_bits);
+  auto nonnegative = g_expr_builder->createIte(equal, zero, one);
+  return registerExpression(
+      g_expr_builder->createIte(less, minus_one, nonnegative));
 }
 
 SymExpr _sym_build_sext(SymExpr expr, uint8_t bits) {
