@@ -119,6 +119,7 @@ private:
   bool seededToSolver_ = false;
   bool dst1Resolved_ = false;
   std::atomic<bool> dst1Failed_{false};
+  bool fallbackTriggered_ = false;
   bool streamEofKnown_ = false;
   bool warned_ = false;
   bool dirty_ = false;

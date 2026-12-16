@@ -134,6 +134,10 @@ public:
       p.set(":timeout", *g_config.solverTimeoutMs);
       solver_.set(p);
     }
+    if (g_config.maxTotalSolverTimeMs.has_value()) {
+      setMaxTotalSolverTimeMs(*g_config.maxTotalSolverTimeMs);
+    }
+    setContextSensitive(g_config.qsymContextSensitive);
   }
 
   void pushInputByte(size_t offset, uint8_t value) {
@@ -145,7 +149,7 @@ public:
 
   void pushPathConstraint(qsym::ExprRef constraint, bool taken,
                           uintptr_t siteId) {
-    if (selectiveInput().inputRejected()) {
+    if (selectiveInput().inputRejected() || solverBudgetExhausted()) {
       return;
     }
     if (!selectiveInput().candidatesReady()) {
@@ -157,7 +161,7 @@ public:
   }
 
   void publishPendingCandidates() {
-    if (selectiveInput().inputRejected()) {
+    if (selectiveInput().inputRejected() || solverBudgetExhausted()) {
       pendingConstraints_.clear();
       return;
     }
@@ -169,6 +173,9 @@ public:
     auto pending = std::move(pendingConstraints_);
     pendingConstraints_.clear();
     for (const auto &entry : pending) {
+      if (solverBudgetExhausted()) {
+        break;
+      }
       pushPathConstraint(entry.constraint, entry.taken, entry.siteId);
     }
   }
@@ -183,10 +190,14 @@ public:
       _sym_set_parameter_expression(0, nullptr);
       _sym_set_parameter_expression(1, nullptr);
       handler(values.data(), values.size());
+      selectiveInput().recordTestcaseGenerated(solving_time_);
     } else {
+      const INT32 before = num_generated_;
       Solver::saveValues(suffix);
+      if (num_generated_ > before) {
+        selectiveInput().recordTestcaseGenerated(solving_time_);
+      }
     }
-    selectiveInput().recordTestcaseGenerated(solving_time_);
   }
 
 private:

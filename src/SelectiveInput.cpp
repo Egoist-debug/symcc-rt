@@ -379,6 +379,7 @@ void SelectiveInput::resetDst1StreamParser() {
   dst1Intervals_.clear();
   dst1Resolved_ = false;
   dst1Failed_ = false;
+  fallbackTriggered_ = false;
   parseError_.clear();
 }
 
@@ -619,11 +620,19 @@ void SelectiveInput::advanceStreamingDst1(bool eofKnown) {
         if (g_config.selectiveMode == SelectiveMode::Dst1ResponseSections) {
           const bool selected =
               indexSelected(g_config.selectiveResponseIndices, streamRespIdx_);
-          if (selected && streamRespPos_ < respLen) {
-            addMergedInterval(dst1Intervals_, respStart + streamRespPos_,
-                              respEnd);
-            computeFinalIntervals();
-            dirty_ = true;
+          if (selected) {
+            if (streamRespPos_ < respLen) {
+              addMergedInterval(dst1Intervals_, respStart + streamRespPos_,
+                                respEnd);
+              computeFinalIntervals();
+              dirty_ = true;
+            } else if (g_config.selectiveFallbackMode ==
+                       SelectiveMode::Dst1ResponseFull) {
+              addMergedInterval(dst1Intervals_, respStart, respEnd);
+              fallbackTriggered_ = true;
+              computeFinalIntervals();
+              dirty_ = true;
+            }
           }
           ++streamRespIdx_;
           streamStage_ = Dst1StreamStage::RespDnsHeader;
@@ -638,6 +647,20 @@ void SelectiveInput::advanceStreamingDst1(bool eofKnown) {
       const NameSkipStatus ns =
           trySkipDnsNamePrefix(resp, availLen, respLen, &qpos);
       if (ns == NameSkipStatus::Invalid) {
+        if (g_config.selectiveMode == SelectiveMode::Dst1ResponseSections &&
+            g_config.selectiveFallbackMode == SelectiveMode::Dst1ResponseFull) {
+          const bool selected =
+              indexSelected(g_config.selectiveResponseIndices, streamRespIdx_);
+          if (selected) {
+            addMergedInterval(dst1Intervals_, respStart, respEnd);
+            fallbackTriggered_ = true;
+            computeFinalIntervals();
+            dirty_ = true;
+          }
+          ++streamRespIdx_;
+          streamStage_ = Dst1StreamStage::RespDnsHeader;
+          break;
+        }
         failDst1Stream("malformed_dns_question");
         return;
       }
@@ -648,6 +671,20 @@ void SelectiveInput::advanceStreamingDst1(bool eofKnown) {
         return;
       }
       if (qpos + 4U > respLen) {
+        if (g_config.selectiveMode == SelectiveMode::Dst1ResponseSections &&
+            g_config.selectiveFallbackMode == SelectiveMode::Dst1ResponseFull) {
+          const bool selected =
+              indexSelected(g_config.selectiveResponseIndices, streamRespIdx_);
+          if (selected) {
+            addMergedInterval(dst1Intervals_, respStart, respEnd);
+            fallbackTriggered_ = true;
+            computeFinalIntervals();
+            dirty_ = true;
+          }
+          ++streamRespIdx_;
+          streamStage_ = Dst1StreamStage::RespDnsHeader;
+          break;
+        }
         failDst1Stream("malformed_dns_question");
         return;
       }
@@ -761,6 +798,18 @@ void SelectiveInput::advanceStreamingDst1(bool eofKnown) {
       if (len > streamExpectedTotal_) {
         failDst1Stream("dst1_length_mismatch");
         return;
+      }
+
+      if (dst1Intervals_.empty() &&
+          g_config.selectiveMode == SelectiveMode::Dst1ResponseSections &&
+          g_config.selectiveFallbackMode == SelectiveMode::Dst1ResponseFull) {
+        for (size_t i = 0; i < streamResponseSpans_.size(); ++i) {
+          if (indexSelected(g_config.selectiveResponseIndices, i)) {
+            addMergedInterval(dst1Intervals_, streamResponseSpans_[i].start,
+                              streamResponseSpans_[i].end);
+            fallbackTriggered_ = true;
+          }
+        }
       }
 
       dst1Resolved_ = true;
@@ -939,6 +988,8 @@ void SelectiveInput::flushStatsIfEnabled(bool force) {
       << "  \"has_explicit_ranges\": "
       << (g_config.hasSymbolicRanges ? "true" : "false") << ",\n"
       << "  \"parse_ok\": " << (parseOk ? "true" : "false") << ",\n"
+      << "  \"fallback_triggered\": " << (fallbackTriggered_ ? "true" : "false")
+      << ",\n"
       << "  \"parse_error\": \"" << jsonEscape(err) << "\",\n"
       << "  \"total_bytes\": " << totalBytes << ",\n"
       << "  \"symbolic_bytes\": " << symbolicBytes << ",\n"

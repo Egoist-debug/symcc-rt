@@ -287,6 +287,19 @@ void loadConfig() {
     g_config.selectiveMode = parseSelectiveMode(selectiveMode);
   }
 
+  auto *selectiveFallbackMode = getenv("SYMCC_SELECTIVE_FALLBACK_MODE");
+  if (selectiveFallbackMode != nullptr) {
+    const std::string trimmed = trimAsciiWhitespace(selectiveFallbackMode);
+    if (!trimmed.empty()) {
+      const SelectiveMode fb = parseSelectiveMode(trimmed);
+      if (fb != SelectiveMode::Dst1ResponseFull) {
+        failConfig("Unsupported SYMCC_SELECTIVE_FALLBACK_MODE '" + trimmed +
+                   "' (supported: dst1_response_full)");
+      }
+      g_config.selectiveFallbackMode = fb;
+    }
+  }
+
   auto *responseIndex = getenv("SYMCC_SELECTIVE_RESPONSE_INDEX");
   if (responseIndex != nullptr) {
     g_config.selectiveResponseIndices = parseResponseIndices(responseIndex);
@@ -310,5 +323,23 @@ void loadConfig() {
       failConfig("SYMCC_SOLVER_TIMEOUT_MS must be in range 1..600000");
     }
     g_config.solverTimeoutMs = static_cast<unsigned>(ms);
+  }
+
+  auto *maxTotalSolverTimeMs = getenv("SYMCC_MAX_TOTAL_SOLVER_TIME_MS");
+  if (maxTotalSolverTimeMs != nullptr) {
+    const std::string trimmed = trimAsciiWhitespace(maxTotalSolverTimeMs);
+    if (!trimmed.empty()) {
+      const size_t ms =
+          parseStrictSizeT(trimmed, "SYMCC_MAX_TOTAL_SOLVER_TIME_MS");
+      if (ms == 0 || ms > 6000000) {
+        failConfig("SYMCC_MAX_TOTAL_SOLVER_TIME_MS must be in range 1..6000000");
+      }
+      g_config.maxTotalSolverTimeMs = static_cast<uint64_t>(ms);
+    }
+  }
+
+  auto *qsymContextSensitive = getenv("SYMCC_QSYM_CONTEXT_SENSITIVE");
+  if (qsymContextSensitive != nullptr) {
+    g_config.qsymContextSensitive = checkFlagString(qsymContextSensitive);
   }
 }

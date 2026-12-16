@@ -17,6 +17,7 @@
 #define CONFIG_H
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <variant>
@@ -99,6 +100,12 @@ struct Config {
   /// Automatic selective symbolization mode (SYMCC_SELECTIVE_MODE).
   SelectiveMode selectiveMode = SelectiveMode::All;
 
+  /// Optional opt-in escalation mode (SYMCC_SELECTIVE_FALLBACK_MODE),
+  /// e.g. dst1_response_full when dst1_response_sections encounters a
+  /// malformed DNS response question or zero post-question bytes on an
+  /// otherwise wire-valid DST1 transcript. Unset preserves strict fail-closed.
+  std::optional<SelectiveMode> selectiveFallbackMode = std::nullopt;
+
   /// Optional 0-based response index filter (SYMCC_SELECTIVE_RESPONSE_INDEX).
   std::vector<size_t> selectiveResponseIndices;
 
@@ -110,6 +117,14 @@ struct Config {
 
   /// Optional per-query Z3 solver timeout in milliseconds (SYMCC_SOLVER_TIMEOUT_MS).
   std::optional<unsigned> solverTimeoutMs = std::nullopt;
+
+  /// Optional process-level cumulative Z3 solver budget in milliseconds
+  /// (SYMCC_MAX_TOTAL_SOLVER_TIME_MS). Unset means unlimited.
+  std::optional<uint64_t> maxTotalSolverTimeMs = std::nullopt;
+
+  /// Whether QSYM context-sensitive branch pruning re-solves covered edges in
+  /// new call/branch contexts (SYMCC_QSYM_CONTEXT_SENSITIVE; default true).
+  bool qsymContextSensitive = true;
 };
 
 /// The global configuration object.
