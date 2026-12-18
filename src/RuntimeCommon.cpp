@@ -425,8 +425,7 @@ SymExpr _sym_build_add_overflow(SymExpr a, SymExpr b, bool is_signed,
       // Check if the addition overflowed into the extra bit
       SymExpr add_zext =
           _sym_build_add(_sym_build_zext(a, 1), _sym_build_zext(b, 1));
-      return _sym_build_equal(_sym_extract_helper(add_zext, bits, bits),
-                              _sym_build_true());
+      return _sym_build_bit_to_bool(_sym_extract_helper(add_zext, bits, bits));
     }
   }();
 
@@ -448,8 +447,7 @@ SymExpr _sym_build_sub_overflow(SymExpr a, SymExpr b, bool is_signed,
       // Check if the subtraction overflowed into the extra bit
       SymExpr sub_zext =
           _sym_build_sub(_sym_build_zext(a, 1), _sym_build_zext(b, 1));
-      return _sym_build_equal(_sym_extract_helper(sub_zext, bits, bits),
-                              _sym_build_true());
+      return _sym_build_bit_to_bool(_sym_extract_helper(sub_zext, bits, bits));
     }
   }();
 
@@ -468,12 +466,12 @@ SymExpr _sym_build_mul_overflow(SymExpr a, SymExpr b, bool is_signed,
       return _sym_build_not_equal(mul_sext,
                                   _sym_build_sext(_sym_build_mul(a, b), bits));
     } else {
-      // Check if the multiplication overflowed into the extra bit
+      // Check if the multiplication overflowed into the upper half
       SymExpr mul_zext =
           _sym_build_mul(_sym_build_zext(a, bits), _sym_build_zext(b, bits));
-      return _sym_build_equal(
-          _sym_extract_helper(mul_zext, 2 * bits - 1, 2 * bits - 1),
-          _sym_build_true());
+      return _sym_build_not_equal(
+          _sym_extract_helper(mul_zext, 2 * bits - 1, bits),
+          _sym_build_integer(0, static_cast<uint8_t>(bits)));
     }
   }();
 
