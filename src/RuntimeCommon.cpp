@@ -59,7 +59,11 @@ SymExpr buildMaxUnsignedInt(uint8_t bits) {
 /// overflow parameter is expected to be a symbolic Boolean.
 SymExpr buildOverflowResult(SymExpr result_expr, SymExpr overflow,
                             bool little_endian) {
+  if (result_expr == nullptr || overflow == nullptr)
+    return nullptr;
   auto result_bits = _sym_bits_helper(result_expr);
+  if (result_bits == 0)
+    return nullptr;
   assert(result_bits % 8 == 0 &&
          "Arithmetic with overflow on integers of invalid length");
 
@@ -70,6 +74,8 @@ SymExpr buildOverflowResult(SymExpr result_expr, SymExpr overflow,
   auto result_expr_mem =
       little_endian ? _sym_build_bswap(result_expr) : result_expr;
   auto overflow_byte = _sym_build_zext(_sym_build_bool_to_bit(overflow), 7);
+  if (result_expr_mem == nullptr || overflow_byte == nullptr)
+    return nullptr;
 
   // There's no padding if the result is a single byte.
   if (result_bits == 8) {
@@ -175,16 +181,19 @@ SymExpr _sym_read_memory(uint8_t *addr, size_t length, bool little_endian) {
     return nullptr;
 
   ReadOnlyShadow shadow(addr, length);
-  return std::accumulate(shadow.begin_non_null(), shadow.end_non_null(),
-                         static_cast<SymExpr>(nullptr),
-                         [&](SymExpr result, SymExpr byteExpr) {
-                           if (result == nullptr)
-                             return byteExpr;
-
-                           return little_endian
-                                      ? _sym_concat_helper(byteExpr, result)
-                                      : _sym_concat_helper(result, byteExpr);
-                         });
+  SymExpr result = nullptr;
+  for (auto it = shadow.begin_non_null(); it != shadow.end_non_null(); ++it) {
+    SymExpr byteExpr = *it;
+    if (result == nullptr) {
+      result = byteExpr;
+    } else {
+      result = little_endian ? _sym_concat_helper(byteExpr, result)
+                             : _sym_concat_helper(result, byteExpr);
+      if (result == nullptr)
+        return nullptr;
+    }
+  }
+  return result;
 }
 
 void _sym_write_memory(uint8_t *addr, size_t length, SymExpr expr,
@@ -227,15 +236,19 @@ void _sym_write_memory(uint8_t *addr, size_t length, SymExpr expr,
 
 SymExpr _sym_build_extract(SymExpr expr, uint64_t offset, uint64_t length,
                            bool little_endian) {
+  if (expr == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t totalBits = _sym_bits_helper(expr);
+  if (totalBits == 0)
+    return nullptr;
   assert((totalBits % 8 == 0) && "Aggregate type contains partial bytes");
 
   SymExpr result;
   if (little_endian) {
     result = _sym_extract_helper(expr, totalBits - offset * 8 - 1,
                                  totalBits - offset * 8 - 8);
-    for (size_t i = 1; i < length; i++) {
+    for (size_t i = 1; i < length && result != nullptr; i++) {
       result = _sym_concat_helper(
           _sym_extract_helper(expr, totalBits - (offset + i) * 8 - 1,
                               totalBits - (offset + i + 1) * 8),
@@ -250,29 +263,43 @@ SymExpr _sym_build_extract(SymExpr expr, uint64_t offset, uint64_t length,
 }
 
 SymExpr _sym_build_bswap(SymExpr expr) {
+  if (expr == nullptr)
+    return nullptr;
   size_t bits = _sym_bits_helper(expr);
+  if (bits == 0)
+    return nullptr;
   assert((bits % 16 == 0) && "bswap is not applicable");
   return _sym_build_extract(expr, 0, bits / 8, true);
 }
 
 SymExpr _sym_build_insert(SymExpr target, SymExpr to_insert, uint64_t offset,
                           bool little_endian) {
+  if (target == nullptr || to_insert == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bitsToInsert = _sym_bits_helper(to_insert);
+  size_t targetBits = _sym_bits_helper(target);
+  if (bitsToInsert == 0 || targetBits == 0)
+    return nullptr;
   assert((bitsToInsert % 8 == 0) &&
          "Expression to insert contains partial bytes");
 
   SymExpr beforeInsert =
       (offset == 0) ? nullptr : _sym_build_extract(target, 0, offset, false);
+  if (offset != 0 && beforeInsert == nullptr)
+    return nullptr;
   SymExpr newPiece = (little_endian && bitsToInsert > 8)
                          ? _sym_build_bswap(to_insert)
                          : to_insert;
-  uint64_t afterLen =
-      (_sym_bits_helper(target) / 8) - offset - (bitsToInsert / 8);
+  if (newPiece == nullptr)
+    return nullptr;
+  uint64_t afterLen = (targetBits / 8) - offset - (bitsToInsert / 8);
   SymExpr afterInsert =
       (afterLen == 0) ? nullptr
                       : _sym_build_extract(target, offset + (bitsToInsert / 8),
                                            afterLen, false);
+  if (afterLen != 0 && afterInsert == nullptr)
+    return nullptr;
 
   SymExpr result = beforeInsert;
   if (result == nullptr) {
@@ -281,7 +308,7 @@ SymExpr _sym_build_insert(SymExpr target, SymExpr to_insert, uint64_t offset,
     result = _sym_concat_helper(result, newPiece);
   }
 
-  if (afterInsert != nullptr) {
+  if (result != nullptr && afterInsert != nullptr) {
     result = _sym_concat_helper(result, afterInsert);
   }
 
@@ -301,8 +328,12 @@ SymExpr _sym_build_zero_bytes(size_t length) {
 }
 
 SymExpr _sym_build_sadd_sat(SymExpr a, SymExpr b) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
   SymExpr min = buildMinSignedInt(bits);
   SymExpr max = buildMaxSignedInt(bits);
   SymExpr add_sext =
@@ -323,8 +354,12 @@ SymExpr _sym_build_sadd_sat(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_uadd_sat(SymExpr a, SymExpr b) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
   SymExpr max = buildMaxUnsignedInt(bits);
   SymExpr add_zext =
       _sym_build_add(_sym_build_zext(a, 1), _sym_build_zext(b, 1));
@@ -339,8 +374,12 @@ SymExpr _sym_build_uadd_sat(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_ssub_sat(SymExpr a, SymExpr b) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
   SymExpr min = buildMinSignedInt(bits);
   SymExpr max = buildMaxSignedInt(bits);
 
@@ -362,8 +401,12 @@ SymExpr _sym_build_ssub_sat(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_usub_sat(SymExpr a, SymExpr b) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
 
   return _sym_build_ite(
       // If `a >= b`, then no overflow occurs and...
@@ -380,8 +423,12 @@ static SymExpr _sym_build_shift_left_overflow(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_sshl_sat(SymExpr a, SymExpr b) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
 
   return _sym_build_ite(
       // If an overflow occurred...
@@ -398,8 +445,12 @@ SymExpr _sym_build_sshl_sat(SymExpr a, SymExpr b) {
 }
 
 SymExpr _sym_build_ushl_sat(SymExpr a, SymExpr b) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
 
   return _sym_build_ite(
       // If an overflow occurred...
@@ -412,8 +463,12 @@ SymExpr _sym_build_ushl_sat(SymExpr a, SymExpr b) {
 
 SymExpr _sym_build_add_overflow(SymExpr a, SymExpr b, bool is_signed,
                                 bool little_endian) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
   SymExpr overflow = [&]() {
     if (is_signed) {
       // Check if the additions are different
@@ -434,8 +489,12 @@ SymExpr _sym_build_add_overflow(SymExpr a, SymExpr b, bool is_signed,
 
 SymExpr _sym_build_sub_overflow(SymExpr a, SymExpr b, bool is_signed,
                                 bool little_endian) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
   SymExpr overflow = [&]() {
     if (is_signed) {
       // Check if the subtractions are different
@@ -456,8 +515,12 @@ SymExpr _sym_build_sub_overflow(SymExpr a, SymExpr b, bool is_signed,
 
 SymExpr _sym_build_mul_overflow(SymExpr a, SymExpr b, bool is_signed,
                                 bool little_endian) {
+  if (a == nullptr || b == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(a);
+  if (bits == 0)
+    return nullptr;
   SymExpr overflow = [&]() {
     if (is_signed) {
       // Check if the multiplications are different
@@ -479,8 +542,12 @@ SymExpr _sym_build_mul_overflow(SymExpr a, SymExpr b, bool is_signed,
 }
 
 SymExpr _sym_build_funnel_shift_left(SymExpr a, SymExpr b, SymExpr c) {
+  if (a == nullptr || b == nullptr || c == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(c);
+  if (bits == 0)
+    return nullptr;
   SymExpr concat = _sym_concat_helper(a, b);
   SymExpr shift = _sym_build_unsigned_rem(c, _sym_build_integer(bits, bits));
   SymExpr shiftExt = _sym_build_zext(shift, static_cast<uint8_t>(bits));
@@ -490,8 +557,12 @@ SymExpr _sym_build_funnel_shift_left(SymExpr a, SymExpr b, SymExpr c) {
 }
 
 SymExpr _sym_build_funnel_shift_right(SymExpr a, SymExpr b, SymExpr c) {
+  if (a == nullptr || b == nullptr || c == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(c);
+  if (bits == 0)
+    return nullptr;
   SymExpr concat = _sym_concat_helper(a, b);
   SymExpr shift = _sym_build_unsigned_rem(c, _sym_build_integer(bits, bits));
   SymExpr shiftExt = _sym_build_zext(shift, static_cast<uint8_t>(bits));
@@ -501,8 +572,12 @@ SymExpr _sym_build_funnel_shift_right(SymExpr a, SymExpr b, SymExpr c) {
 }
 
 SymExpr _sym_build_abs(SymExpr expr) {
+  if (expr == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   size_t bits = _sym_bits_helper(expr);
+  if (bits == 0)
+    return nullptr;
   return _sym_build_ite(
       _sym_build_signed_greater_equal(expr, _sym_build_integer(0, bits)), expr,
       _sym_build_sub(_sym_build_integer(0, bits), expr));
@@ -571,6 +646,8 @@ SymExpr _sym_build_bit_to_bool(SymExpr expr) {
     return nullptr;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  return _sym_build_not_equal(expr,
-                              _sym_build_integer(0, _sym_bits_helper(expr)));
+  size_t bits = _sym_bits_helper(expr);
+  if (bits == 0)
+    return nullptr;
+  return _sym_build_not_equal(expr, _sym_build_integer(0, bits));
 }

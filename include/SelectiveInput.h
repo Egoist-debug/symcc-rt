@@ -81,6 +81,17 @@ public:
   /// (caller holds runtimeMutex()).
   void recordTestcaseGenerated(uint64_t solverTimeUs);
 
+  /// Record a Layer-2 runtime expression complexity auto-concretization event
+  /// (caller holds runtimeMutex()).
+  void recordComplexityConcretized();
+
+  /// Update Layer-3 solver defense telemetry snapshot
+  /// (caller holds runtimeMutex()).
+  void updateSolverDefenseStats(uint64_t skippedIntractableSites,
+                                uint64_t skippedHighDepConstraints,
+                                uint64_t solverTimeouts,
+                                uint64_t cooledDownSites);
+
   /// Flush selective stats atomically if SYMCC_SELECTIVE_STATS_FILE is set
   /// (caller holds runtimeMutex()).
   void flushStatsIfEnabled(bool force = false);
@@ -146,6 +157,11 @@ private:
   uint64_t constraintCount_ = 0;
   uint64_t testcaseCount_ = 0;
   uint64_t solverTimeUs_ = 0;
+  uint64_t complexityConcretizedCount_ = 0;
+  uint64_t skippedIntractableSitesCount_ = 0;
+  uint64_t skippedHighDepConstraintsCount_ = 0;
+  uint64_t solverTimeoutsCount_ = 0;
+  uint64_t cooledDownSitesCount_ = 0;
 };
 
 /// Global singleton selective input coordinator.

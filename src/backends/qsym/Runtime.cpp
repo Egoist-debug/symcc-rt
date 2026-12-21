@@ -95,7 +95,32 @@ std::once_flag g_init_once;
 /// workload.
 std::map<SymExpr, qsym::ExprRef> allocatedExpressions;
 
-SymExpr registerExpression(const qsym::ExprRef &expr) {
+qsym::ExprRef lookupExpression(SymExpr expr) {
+  if (expr == nullptr)
+    return nullptr;
+  auto it = allocatedExpressions.find(expr);
+  if (it == allocatedExpressions.end())
+    return nullptr;
+  return it->second;
+}
+
+SymExpr registerExpression(const qsym::ExprRef &expr,
+                           bool enforceComplexityBounds = false) {
+  if (expr == nullptr)
+    return nullptr;
+
+  if (enforceComplexityBounds && !expr->isConstant() && !expr->isBool() &&
+      expr->kind() != qsym::Read) {
+    if ((g_config.maxExprMixScore.has_value() &&
+         static_cast<uint32_t>(expr->mixScore()) >
+             *g_config.maxExprMixScore) ||
+        (g_config.maxExprDepth.has_value() &&
+         static_cast<uint32_t>(expr->depth()) > *g_config.maxExprDepth)) {
+      selectiveInput().recordComplexityConcretized();
+      return nullptr;
+    }
+  }
+
   SymExpr rawExpr = expr.get();
 
   if (allocatedExpressions.count(rawExpr) == 0) {
@@ -158,9 +183,16 @@ public:
       z3::params p(context_);
       p.set(":timeout", *g_config.solverTimeoutMs);
       solver_.set(p);
+      setSolverTimeoutMs(*g_config.solverTimeoutMs);
     }
     if (g_config.maxTotalSolverTimeMs.has_value()) {
       setMaxTotalSolverTimeMs(*g_config.maxTotalSolverTimeMs);
+    }
+    if (g_config.siteTimeoutLimit.has_value()) {
+      setSiteTimeoutLimit(*g_config.siteTimeoutLimit);
+    }
+    if (g_config.maxConstraintDeps.has_value()) {
+      setMaxConstraintDeps(*g_config.maxConstraintDeps);
     }
     setContextSensitive(g_config.qsymContextSensitive);
   }
@@ -182,6 +214,9 @@ public:
       return;
     }
     addJcc(std::move(constraint), taken, siteId);
+    selectiveInput().updateSolverDefenseStats(
+        skippedIntractableSites(), skippedHighDepConstraints(),
+        solverTimeouts(), cooledDownSiteCount());
     selectiveInput().recordConstraint(solving_time_);
   }
 
@@ -284,6 +319,8 @@ void _sym_initialize(void) {
 }
 
 SymExpr _sym_build_integer(uint64_t value, uint8_t bits) {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   // QSYM's API takes uintptr_t, so we need to be careful when compiling for
   // 32-bit systems: the compiler would helpfully truncate our uint64_t to fit
@@ -303,12 +340,16 @@ SymExpr _sym_build_integer(uint64_t value, uint8_t bits) {
 }
 
 SymExpr _sym_build_integer128(uint64_t high, uint64_t low) {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   std::array<uint64_t, 2> words = {low, high};
   return registerExpression(g_expr_builder->createConstant({128, words}, 128));
 }
 
 SymExpr _sym_build_integer_from_buffer(void *buffer, unsigned num_bits) {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   assert(num_bits % 64 == 0);
   return registerExpression(g_expr_builder->createConstant(
@@ -316,22 +357,30 @@ SymExpr _sym_build_integer_from_buffer(void *buffer, unsigned num_bits) {
 }
 
 SymExpr _sym_build_null_pointer() {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(
       g_expr_builder->createConstant(0, sizeof(uintptr_t) * 8));
 }
 
 SymExpr _sym_build_true() {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createTrue());
 }
 
 SymExpr _sym_build_false() {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createFalse());
 }
 
 SymExpr _sym_build_bool(bool value) {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   return registerExpression(g_expr_builder->createBool(value));
 }
@@ -339,29 +388,41 @@ SymExpr _sym_build_bool(bool value) {
 #define DEF_BV_BINARY_EXPR_BUILDER(name, qsymName)                             \
   SymExpr _sym_build_##name(SymExpr a, SymExpr b) {                            \
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());                \
-    return registerExpression(g_expr_builder->create##qsymName(                \
-        ensureBitVec(allocatedExpressions.at(a)),                              \
-        ensureBitVec(allocatedExpressions.at(b))));                            \
+    auto lhs = lookupExpression(a);                                            \
+    auto rhs = lookupExpression(b);                                            \
+    if (!lhs || !rhs)                                                          \
+      return nullptr;                                                          \
+    return registerExpression(                                                 \
+        g_expr_builder->create##qsymName(ensureBitVec(lhs),                    \
+                                         ensureBitVec(rhs)),                   \
+        true);                                                                 \
   }
 
 #define DEF_EQ_BINARY_EXPR_BUILDER(name, qsymName)                             \
   SymExpr _sym_build_##name(SymExpr a, SymExpr b) {                            \
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());                \
-    auto lhs = allocatedExpressions.at(a);                                     \
-    auto rhs = allocatedExpressions.at(b);                                     \
+    auto lhs = lookupExpression(a);                                            \
+    auto rhs = lookupExpression(b);                                            \
+    if (!lhs || !rhs)                                                          \
+      return nullptr;                                                          \
     if (isBoolSort(lhs) != isBoolSort(rhs)) {                                  \
       lhs = ensureBool(lhs);                                                   \
       rhs = ensureBool(rhs);                                                   \
     }                                                                          \
-    return registerExpression(g_expr_builder->create##qsymName(lhs, rhs));     \
+    return registerExpression(g_expr_builder->create##qsymName(lhs, rhs),      \
+                              true);                                           \
   }
 
 #define DEF_BOOL_BINARY_EXPR_BUILDER(name, qsymName)                           \
   SymExpr _sym_build_##name(SymExpr a, SymExpr b) {                            \
     std::lock_guard<std::recursive_mutex> lock(runtimeMutex());                \
-    return registerExpression(g_expr_builder->create##qsymName(                \
-        ensureBool(allocatedExpressions.at(a)),                                \
-        ensureBool(allocatedExpressions.at(b))));                              \
+    auto lhs = lookupExpression(a);                                            \
+    auto rhs = lookupExpression(b);                                            \
+    if (!lhs || !rhs)                                                          \
+      return nullptr;                                                          \
+    return registerExpression(                                                 \
+        g_expr_builder->create##qsymName(ensureBool(lhs), ensureBool(rhs)),    \
+        true);                                                                 \
   }
 
 DEF_BV_BINARY_EXPR_BUILDER(add, Add)
@@ -400,27 +461,34 @@ DEF_BV_BINARY_EXPR_BUILDER(xor, Xor)
 
 SymExpr _sym_build_neg(SymExpr expr) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  return registerExpression(
-      g_expr_builder->createNeg(ensureBitVec(allocatedExpressions.at(expr))));
+  auto e = lookupExpression(expr);
+  if (!e)
+    return nullptr;
+  return registerExpression(g_expr_builder->createNeg(ensureBitVec(e)), true);
 }
 
 SymExpr _sym_build_not(SymExpr expr) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  return registerExpression(
-      g_expr_builder->createNot(ensureBitVec(allocatedExpressions.at(expr))));
+  auto e = lookupExpression(expr);
+  if (!e)
+    return nullptr;
+  return registerExpression(g_expr_builder->createNot(ensureBitVec(e)), true);
 }
 
 SymExpr _sym_build_ite(SymExpr cond, SymExpr a, SymExpr b) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  auto cond_expr = ensureBool(allocatedExpressions.at(cond));
-  auto true_expr = allocatedExpressions.at(a);
-  auto false_expr = allocatedExpressions.at(b);
+  auto c = lookupExpression(cond);
+  auto true_expr = lookupExpression(a);
+  auto false_expr = lookupExpression(b);
+  if (!c || !true_expr || !false_expr)
+    return nullptr;
+  auto cond_expr = ensureBool(c);
   if (isBoolSort(true_expr) != isBoolSort(false_expr)) {
     true_expr = ensureBitVec(true_expr);
     false_expr = ensureBitVec(false_expr);
   }
   return registerExpression(
-      g_expr_builder->createIte(cond_expr, true_expr, false_expr));
+      g_expr_builder->createIte(cond_expr, true_expr, false_expr), true);
 }
 
 SymExpr _sym_build_three_way_compare(SymExpr left, uint8_t operand_bits,
@@ -432,8 +500,12 @@ SymExpr _sym_build_three_way_compare(SymExpr left, uint8_t operand_bits,
   }
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  auto left_expr = ensureBitVec(allocatedExpressions.at(left));
-  auto right_expr = ensureBitVec(allocatedExpressions.at(right));
+  auto lhs = lookupExpression(left);
+  auto rhs = lookupExpression(right);
+  if (!lhs || !rhs)
+    return nullptr;
+  auto left_expr = ensureBitVec(lhs);
+  auto right_expr = ensureBitVec(rhs);
   if (left_expr->bits() != operand_bits ||
       right_expr->bits() != operand_bits) {
     return nullptr;
@@ -448,7 +520,7 @@ SymExpr _sym_build_three_way_compare(SymExpr left, uint8_t operand_bits,
   auto one = g_expr_builder->createConstant(1, result_bits);
   auto nonnegative = g_expr_builder->createIte(equal, zero, one);
   return registerExpression(
-      g_expr_builder->createIte(less, minus_one, nonnegative));
+      g_expr_builder->createIte(less, minus_one, nonnegative), true);
 }
 
 SymExpr _sym_build_sext(SymExpr expr, uint8_t bits) {
@@ -456,8 +528,12 @@ SymExpr _sym_build_sext(SymExpr expr, uint8_t bits) {
     return nullptr;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  auto bv = ensureBitVec(allocatedExpressions.at(expr));
-  return registerExpression(g_expr_builder->createSExt(bv, bits + bv->bits()));
+  auto e = lookupExpression(expr);
+  if (!e)
+    return nullptr;
+  auto bv = ensureBitVec(e);
+  return registerExpression(g_expr_builder->createSExt(bv, bits + bv->bits()),
+                            true);
 }
 
 SymExpr _sym_build_zext(SymExpr expr, uint8_t bits) {
@@ -465,8 +541,12 @@ SymExpr _sym_build_zext(SymExpr expr, uint8_t bits) {
     return nullptr;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  auto bv = ensureBitVec(allocatedExpressions.at(expr));
-  return registerExpression(g_expr_builder->createZExt(bv, bits + bv->bits()));
+  auto e = lookupExpression(expr);
+  if (!e)
+    return nullptr;
+  auto bv = ensureBitVec(e);
+  return registerExpression(g_expr_builder->createZExt(bv, bits + bv->bits()),
+                            true);
 }
 
 SymExpr _sym_build_trunc(SymExpr expr, uint8_t bits) {
@@ -474,8 +554,11 @@ SymExpr _sym_build_trunc(SymExpr expr, uint8_t bits) {
     return nullptr;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  return registerExpression(g_expr_builder->createTrunc(
-      ensureBitVec(allocatedExpressions.at(expr)), bits));
+  auto e = lookupExpression(expr);
+  if (!e)
+    return nullptr;
+  return registerExpression(g_expr_builder->createTrunc(ensureBitVec(e), bits),
+                            true);
 }
 
 void _sym_push_path_constraint(SymExpr constraint, int taken,
@@ -484,8 +567,10 @@ void _sym_push_path_constraint(SymExpr constraint, int taken,
     return;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  g_enhanced_solver->pushPathConstraint(
-      ensureBool(allocatedExpressions.at(constraint)), taken != 0, site_id);
+  auto c = lookupExpression(constraint);
+  if (!c)
+    return;
+  g_enhanced_solver->pushPathConstraint(ensureBool(c), taken != 0, site_id);
 }
 
 void _sym_record_input_byte(size_t offset, uint8_t value) {
@@ -503,6 +588,8 @@ void _sym_publish_pending_candidates(void) {
 }
 
 SymExpr _sym_get_input_byte(size_t offset, uint8_t value) {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   if (g_enhanced_solver != nullptr) {
     g_enhanced_solver->pushInputByte(offset, value);
@@ -512,21 +599,31 @@ SymExpr _sym_get_input_byte(size_t offset, uint8_t value) {
 
 SymExpr _sym_concat_helper(SymExpr a, SymExpr b) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  return registerExpression(g_expr_builder->createConcat(
-      ensureBitVec(allocatedExpressions.at(a)),
-      ensureBitVec(allocatedExpressions.at(b))));
+  auto lhs = lookupExpression(a);
+  auto rhs = lookupExpression(b);
+  if (!lhs || !rhs)
+    return nullptr;
+  return registerExpression(
+      g_expr_builder->createConcat(ensureBitVec(lhs), ensureBitVec(rhs)), true);
 }
 
 SymExpr _sym_extract_helper(SymExpr expr, size_t first_bit, size_t last_bit) {
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  return registerExpression(g_expr_builder->createExtract(
-      ensureBitVec(allocatedExpressions.at(expr)), last_bit,
-      first_bit - last_bit + 1));
+  auto e = lookupExpression(expr);
+  if (!e)
+    return nullptr;
+  return registerExpression(
+      g_expr_builder->createExtract(ensureBitVec(e), last_bit,
+                                    first_bit - last_bit + 1),
+      true);
 }
 
 size_t _sym_bits_helper(SymExpr expr) {
+  if (expr == nullptr)
+    return 0;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  return expr->bits();
+  auto e = lookupExpression(expr);
+  return e ? e->bits() : 0;
 }
 
 SymExpr _sym_build_bool_to_bit(SymExpr expr) {
@@ -534,7 +631,10 @@ SymExpr _sym_build_bool_to_bit(SymExpr expr) {
     return nullptr;
 
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
-  return registerExpression(ensureBitVec(allocatedExpressions.at(expr)));
+  auto e = lookupExpression(expr);
+  if (!e)
+    return nullptr;
+  return registerExpression(ensureBitVec(e), true);
 }
 
 //
@@ -548,6 +648,8 @@ SymExpr _sym_build_bool_to_bit(SymExpr expr) {
 // them.
 
 SymExpr _sym_build_float(double, int is_double) {
+  if (qsym::g_expr_builder == nullptr)
+    return nullptr;
   std::lock_guard<std::recursive_mutex> lock(runtimeMutex());
   // We create an all-zeros bit vector, mainly to capture the length of the
   // value. This is compatible with our dummy implementation of

@@ -342,4 +342,33 @@ void loadConfig() {
   if (qsymContextSensitive != nullptr) {
     g_config.qsymContextSensitive = checkFlagString(qsymContextSensitive);
   }
+
+  auto parseOptionalPositiveBound = [](const char *envName, size_t maxVal,
+                                       std::optional<uint32_t> &dest) {
+    auto *raw = getenv(envName);
+    if (raw == nullptr)
+      return;
+    const std::string trimmed = trimAsciiWhitespace(raw);
+    if (trimmed.empty())
+      return;
+    const size_t val = parseStrictSizeT(trimmed, envName);
+    if (val == 0) {
+      dest = std::nullopt;
+      return;
+    }
+    if (val > maxVal) {
+      failConfig(std::string(envName) + " must be in range 0.." +
+                 std::to_string(maxVal));
+    }
+    dest = static_cast<uint32_t>(val);
+  };
+
+  parseOptionalPositiveBound("SYMCC_MAX_EXPR_MIX_SCORE", 10000,
+                             g_config.maxExprMixScore);
+  parseOptionalPositiveBound("SYMCC_MAX_EXPR_DEPTH", 10000,
+                             g_config.maxExprDepth);
+  parseOptionalPositiveBound("SYMCC_SITE_TIMEOUT_LIMIT", 10000,
+                             g_config.siteTimeoutLimit);
+  parseOptionalPositiveBound("SYMCC_MAX_CONSTRAINT_DEPS", 100000,
+                             g_config.maxConstraintDeps);
 }

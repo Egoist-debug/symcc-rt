@@ -934,6 +934,27 @@ void SelectiveInput::recordTestcaseGenerated(uint64_t solverTimeUs) {
   flushStatsIfEnabled(true);
 }
 
+void SelectiveInput::recordComplexityConcretized() {
+  ++complexityConcretizedCount_;
+  dirty_ = true;
+}
+
+void SelectiveInput::updateSolverDefenseStats(uint64_t skippedIntractableSites,
+                                              uint64_t skippedHighDepConstraints,
+                                              uint64_t solverTimeouts,
+                                              uint64_t cooledDownSites) {
+  if (skippedIntractableSites != skippedIntractableSitesCount_ ||
+      skippedHighDepConstraints != skippedHighDepConstraintsCount_ ||
+      solverTimeouts != solverTimeoutsCount_ ||
+      cooledDownSites != cooledDownSitesCount_) {
+    skippedIntractableSitesCount_ = skippedIntractableSites;
+    skippedHighDepConstraintsCount_ = skippedHighDepConstraints;
+    solverTimeoutsCount_ = solverTimeouts;
+    cooledDownSitesCount_ = cooledDownSites;
+    dirty_ = true;
+  }
+}
+
 void SelectiveInput::flushStatsIfEnabled(bool force) {
   if (g_config.selectiveStatsFile.empty()) {
     return;
@@ -996,6 +1017,14 @@ void SelectiveInput::flushStatsIfEnabled(bool force) {
       << "  \"constraints\": " << constraintCount_ << ",\n"
       << "  \"testcases\": " << testcaseCount_ << ",\n"
       << "  \"solver_time_us\": " << solverTimeUs_ << ",\n"
+      << "  \"complexity_concretized\": " << complexityConcretizedCount_
+      << ",\n"
+      << "  \"skipped_intractable_sites\": " << skippedIntractableSitesCount_
+      << ",\n"
+      << "  \"skipped_high_dep_constraints\": "
+      << skippedHighDepConstraintsCount_ << ",\n"
+      << "  \"solver_timeouts\": " << solverTimeoutsCount_ << ",\n"
+      << "  \"cooled_down_sites\": " << cooledDownSitesCount_ << ",\n"
       << "  \"resolved_intervals\": [";
 
   for (size_t i = 0; i < reportIntervals.size(); ++i) {

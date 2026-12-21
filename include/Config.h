@@ -125,6 +125,17 @@ struct Config {
   /// Whether QSYM context-sensitive branch pruning re-solves covered edges in
   /// new call/branch contexts (SYMCC_QSYM_CONTEXT_SENSITIVE; default true).
   bool qsymContextSensitive = true;
+
+  /// Optional Layer-2 runtime non-linear expression complexity bounds
+  /// (SYMCC_MAX_EXPR_MIX_SCORE, SYMCC_MAX_EXPR_DEPTH). Unset means unlimited.
+  std::optional<uint32_t> maxExprMixScore = std::nullopt;
+  std::optional<uint32_t> maxExprDepth = std::nullopt;
+
+  /// Optional Layer-3 adaptive per-site solver timeout circuit breaker
+  /// (SYMCC_SITE_TIMEOUT_LIMIT) and constraint input-byte dependency fan-in
+  /// guard (SYMCC_MAX_CONSTRAINT_DEPS). Unset means disabled.
+  std::optional<uint32_t> siteTimeoutLimit = std::nullopt;
+  std::optional<uint32_t> maxConstraintDeps = std::nullopt;
 };
 
 /// The global configuration object.
